@@ -12,7 +12,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.openapi.utils import get_openapi
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 
@@ -105,7 +105,7 @@ def create_app(cfg=None, engine=None):
     rt = None
     app = FastAPI(
         title="WhisperJAV Headless",
-        version="0.1.0",
+        version="0.2.0",
         lifespan=lifetime,
         docs_url=None,
         redoc_url=None,
@@ -128,6 +128,12 @@ def create_app(cfg=None, engine=None):
             swagger_css_url="/swagger5/swagger-ui.css",
             swagger_favicon_url="data:,",
             swagger_ui_parameters={"validatorUrl": None},
+        )
+
+    @app.get("/docs/tasks", include_in_schema=False, response_class=PlainTextResponse)
+    async def task_guide():
+        return (Path(__file__).resolve().parents[1] / "docs" / "tasks.md").read_text(
+            encoding="utf-8"
         )
 
     @app.get("/healthz")
@@ -251,12 +257,15 @@ def create_app(cfg=None, engine=None):
         status: str | None = None,
         limit: int = Query(50, ge=1, le=200),
         offset: int = Query(0, ge=0),
+        search: str = Query("", max_length=256),
+        sort: str = Query(
+            "created_at",
+            description="created_at, name, priority, status, stage, pipeline, model, device, language",
+        ),
+        descending: bool = True,
     ):
-        counts = rt.db.counts()
-        return dict(
-            total=counts.get(status, 0) if status else sum(counts.values()),
-            items=[public(t) for t in rt.db.tasks(status, limit, offset)],
-        )
+        total, tasks = rt.db.tasks(status, limit, offset, search, sort, descending)
+        return dict(total=total, items=[public(t) for t in tasks])
 
     @app.get(API + "/tasks/{id}")
     async def detail(id: str):
@@ -331,13 +340,40 @@ def create_app(cfg=None, engine=None):
                         else [{}, {"token": []}]
                     )
         post = doc["paths"][API + "/tasks"]["post"]
+        post["summary"] = "提交单个音频或视频任务"
+        post["description"] = (
+            "[查看完整调用指南和 curl 示例](/docs/tasks)\n\n"
+            "JSON 使用容器可读的绝对路径。multipart/form-data 仅上传音频，request 为可选的 JSON 字符串。返回 202 后通过任务 ID 查询状态。可用引擎、模型和翻译服务见 GET /api/v1/capabilities。"
+        )
         post["parameters"] = [
             {"name": "Idempotency-Key", "in": "header", "schema": {"type": "string"}}
         ]
         post["requestBody"] = {
             "required": True,
             "content": {
-                "application/json": {"schema": s},
+                "application/json": {
+                    "schema": s,
+                    "examples": {
+                        "默认原文字幕": {
+                            "value": {
+                                "input": {"type": "path", "path": "/media/example.mp4"}
+                            }
+                        },
+                        "双格式日语字幕": {
+                            "value": {
+                                "input": {"type": "path", "path": "/media/example.mp4"},
+                                "engine": {
+                                    "pipeline": "balanced",
+                                    "language": "japanese",
+                                    "device": "cpu",
+                                    "compute_type": "int8",
+                                    "vad_threshold": 0.15,
+                                },
+                                "output": {"format": "both", "signature": False},
+                            }
+                        },
+                    },
+                },
                 "multipart/form-data": {
                     "schema": {
                         "type": "object",
@@ -354,7 +390,7 @@ def create_app(cfg=None, engine=None):
             },
         }
         doc["info"]["description"] = (
-            "默认无需鉴权。启用后，程序调用使用 Bearer API Key，浏览器可使用已登录会话。访问控制变更需要 Web 密码。"
+            "[提交任务调用指南](/docs/tasks)\n\n默认无需鉴权。启用后，程序调用使用 Bearer API Key，浏览器可使用已登录会话。访问控制变更需要 Web 密码。"
         )
         return doc
 

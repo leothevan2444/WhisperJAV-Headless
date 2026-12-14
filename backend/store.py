@@ -73,9 +73,37 @@ class Store:
     def counts(self):
         return dict(self.rows("SELECT status,count(*) FROM tasks GROUP BY status"))
 
-    def tasks(self, status, limit, offset):
-        sql = "SELECT body FROM tasks WHERE (? IS NULL OR status=?) ORDER BY seq DESC LIMIT ? OFFSET ?"
-        return [json.loads(r[0]) for r in self.rows(sql, status, status, limit, offset)]
+    def tasks(self, status, limit, offset, search, sort, descending):
+        columns = {
+            "created_at": "seq",
+            "priority": "priority",
+            "status": "status",
+            "name": "json_extract(body,'$.source.name') COLLATE NOCASE",
+            "pipeline": "json_extract(body,'$.effective.pipeline')",
+            "model": "json_extract(body,'$.effective.model')",
+            "device": "json_extract(body,'$.effective.device')",
+            "language": "json_extract(body,'$.effective.language')",
+            "stage": "json_extract(body,'$.stage')",
+        }
+        require(sort in columns, "排序列无效")
+        where = " WHERE (? IS NULL OR status=?)"
+        args = [status, status]
+        if term := search.strip():
+            where += """ AND (instr(lower(json_extract(body,'$.source.name')),lower(?))
+                OR instr(lower(id),lower(?))
+                OR instr(lower(json_extract(body,'$.request.client_id')),lower(?)))"""
+            args.extend([term] * 3)
+        order = columns[sort] + (" DESC" if descending else " ASC")
+        total = self.rows("SELECT count(*) FROM tasks" + where, *args)[0][0]
+        rows = self.rows(
+            "SELECT body FROM tasks"
+            + where
+            + f" ORDER BY {order},seq DESC LIMIT ? OFFSET ?",
+            *args,
+            limit,
+            offset,
+        )
+        return total, [json.loads(r[0]) for r in rows]
 
     def existing(self, key, digest):
         if not key:

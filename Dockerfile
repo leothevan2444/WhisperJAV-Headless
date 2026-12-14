@@ -28,6 +28,7 @@ ENV LD_LIBRARY_PATH=/engine/lib/python3.13/site-packages/nvidia/cublas/lib:/engi
 COPY --from=ui /web/dist web/dist
 COPY config/example.yaml config/example.yaml
 COPY backend backend
+COPY docs/tasks.md docs/tasks.md
 
 FROM api AS cpu
 COPY --from=cpu-engine /engine /engine
@@ -35,3 +36,4 @@ COPY --from=cpu-engine /upstream /upstream
 COPY --from=ui /web/dist web/dist
 COPY config/example.yaml config/example.yaml
 COPY backend backend
+COPY docs/tasks.md docs/tasks.md

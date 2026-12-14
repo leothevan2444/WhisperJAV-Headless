@@ -114,10 +114,12 @@ function Submit({
   caps,
   settings,
   done,
+  pending,
 }: {
   caps: Dict;
   settings: Dict;
   done: (id: string) => void;
+  pending: (v: boolean) => void;
 }) {
   const [upload, setUpload] = useState(false),
     [mode, modeSet] = useState(settings.defaults.pipeline),
@@ -142,12 +144,14 @@ function Submit({
   async function send(ev: React.FormEvent<HTMLFormElement>) {
     ev.preventDefault();
     setBusy(true);
+    pending(true);
     setErr("");
     const f = new FormData(ev.currentTarget);
     const opts = {
       input: upload
         ? { type: "upload" }
         : { type: "path", path: f.get("path") },
+      client_id: f.get("client_id") || undefined,
       priority: Number(f.get("priority")),
       task_type: out === "直接转英文" ? "direct-to-english" : "transcribe",
       engine: {
@@ -184,11 +188,12 @@ function Submit({
       setErr(String(e));
     } finally {
       setBusy(false);
+      pending(false);
     }
   }
   return (
     <form
-      className="card"
+      className="submit"
       onSubmit={send}
       onChange={() =>
         (idem.current = crypto.randomUUID?.() ?? Math.random().toString(36))
@@ -211,7 +216,7 @@ function Submit({
         <input
           aria-label="音频"
           type="file"
-          accept="audio/*"
+          accept={caps.audio_extensions.join(",")}
           required
           name="file"
         />
@@ -225,12 +230,12 @@ function Submit({
       )}
       <p>
         {upload
-          ? "最大 " + settings.storage.max_upload_mb + " MB"
+          ? "最大 " + settings.storage.max_upload_mb + " MiB"
           : "允许的服务端目录 " +
             settings.storage.allowed_input_roots.join("、")}
       </p>
       <h2>识别与输出</h2>
-      <div className="grid">
+      <div className="grid defaults">
         <Select
           title="流水线"
           options={Object.keys(caps.pipelines)}
@@ -257,7 +262,12 @@ function Submit({
           options={models}
           value={model}
           change={setModel}
-          blank="服务默认"
+          blank={
+            "默认 · " +
+            (mode === "balanced" && lang === "japanese"
+              ? settings.defaults.balanced.japanese_model || models[0] || "无"
+              : models[0] || "无")
+          }
         />
         <Select
           title="设备"
@@ -334,6 +344,10 @@ function Submit({
               max={100}
             />
           </label>
+          <label>
+            客户端标识
+            <input name="client_id" maxLength={128} />
+          </label>
           {Object.entries(pipe.parameters).map(([k, f]: [string, any]) => {
             const set = (v: string) => {
               let next = { ...extra };
@@ -396,86 +410,405 @@ function progress(t: Dict) {
       : "")
   );
 }
-function App() {
-  const { access, refresh: refreshAuth, logout, problem } = useAccess();
-  const allowed = access && (!access.enabled || access.authenticated);
-  const [view, go] = useState("概览"),
-    [id, setId] = useState(""),
-    [status, setStatus] = useState<Dict>({}),
-    [settings, config] = useState<Dict>(),
-    [caps, cap] = useState<Dict>(),
-    [list, rows] = useState<Dict>({ items: [] }),
-    [task, detail] = useState<Dict>(),
-    [filter, select] = useState(""),
-    [page, offset] = useState(0),
-    [err, error] = useState(""),
-    [tick, refresh] = useState(0);
+const icons = {
+  wave: "M2 10v4m4-9v14M10 2v20m4-15v10m4-13v16m4-11v6",
+  plus: "M12 4v16M4 12h16",
+  stop: "M5 5h14v14H5z",
+  retry: "M3 11a9 9 0 1 1 2 7M3 4v7h7",
+  trash: "M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7",
+  refresh:
+    "M3 10a9 9 0 0 1 16-4l2 3m0-6v6h-6M21 14a9 9 0 0 1-16 4l-2-3m0 6v-6h6",
+  settings:
+    "M3 6h8m4 0h6M3 12h2m4 0h12M3 18h10m4 0h4M11 4h4v4h-4zM5 10h4v4H5zM13 16h4v4h-4z",
+  book: "M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14",
+  search: "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0m-2 5 6 6",
+  list: "M3 5h2m4 0h12M3 12h2m4 0h12M3 19h2m4 0h12",
+  download: "M12 2v13m-5-5 5 5 5-5M3 16v5h18v-5",
+  close: "M5 5l14 14M19 5 5 19",
+};
+function Icon({ name }: { name: keyof typeof icons }) {
+  return (
+    <svg
+      aria-hidden="true"
+      width="16"
+      height="16"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d={icons[name]} />
+    </svg>
+  );
+}
+function Modal({
+  title,
+  close,
+  busy,
+  children,
+}: {
+  title: string;
+  close: () => void;
+  busy: boolean;
+  children: React.ReactNode;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
-    if (!allowed) {
-      config(undefined);
-      cap(undefined);
-      detail(undefined);
-      rows({ items: [] });
-      return;
-    }
+    const dialog = ref.current!;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+  return (
+    <dialog
+      aria-label={title}
+      ref={ref}
+      onCancel={(e) => {
+        e.preventDefault();
+        if (!busy) close();
+      }}
+    >
+      <header>
+        <b>{title}</b>
+        <button aria-label="关闭窗口" disabled={busy} onClick={close}>
+          <Icon name="close" />
+        </button>
+      </header>
+      <div className="content">{children}</div>
+    </dialog>
+  );
+}
+function Options({
+  caps,
+  settings,
+  access,
+}: {
+  caps: Dict;
+  settings: Dict;
+  access: ReturnType<typeof useAccess>;
+}) {
+  const [tab, change] = useState("访问控制");
+  return (
+    <>
+      <div className="tabs">
+        {["访问控制", "ASR 引擎选项", "服务配置"].map((t) => (
+          <button
+            key={t}
+            className={t === tab ? "chosen" : ""}
+            onClick={() => change(t)}
+          >
+            {t}
+          </button>
+        ))}
+      </div>
+      {tab === "访问控制" ? (
+        <AccessSettings access={access.access!} refresh={access.refresh} />
+      ) : tab === "ASR 引擎选项" ? (
+        <>
+          <p>提交任务时可选择流水线。展开查看模型、语言及支持的参数。</p>
+          {Object.entries(caps.pipelines).map(([k, p]: [string, any]) => (
+            <details key={k}>
+              <summary>
+                {k}　
+                <span className={p.available ? "good" : "warn"}>
+                  {p.available ? "可用" : "缺少 " + p.missing.join("、")}
+                </span>
+              </summary>
+              {Object.entries(p.models).map(([name, m]: [string, any]) => (
+                <p key={name}>
+                  <b>{name}</b>　
+                  {m.available
+                    ? m.languages.map(text).join("、")
+                    : "缺少模型权重"}
+                </p>
+              ))}
+              <details>
+                <summary>可用参数与版本</summary>
+                <pre>{JSON.stringify(p, null, 2)}</pre>
+              </details>
+            </details>
+          ))}
+        </>
+      ) : (
+        <>
+          <h2>服务配置 · 只读</h2>
+          <dl>
+            {Object.entries({
+              默认流水线: settings.defaults.pipeline,
+              默认语言: text(settings.defaults.language),
+              CPU并发: settings.execution.max_cpu_tasks,
+              每任务线程: settings.execution.cpu_threads_per_task,
+              翻译并发: settings.execution.max_translation_tasks,
+              翻译服务: Object.keys(caps.providers).join("、") || "无可用服务",
+              允许目录: settings.storage.allowed_input_roots.join("、"),
+              上传上限: settings.storage.max_upload_mb + " MiB",
+              字幕保留: settings.retention.artifacts_days + " 天",
+              历史保留: settings.retention.history_days + " 天",
+            }).map(([k, v]) => (
+              <div key={k}>
+                <dt>{k}</dt>
+                <dd>{v}</dd>
+              </div>
+            ))}
+          </dl>
+          <details>
+            <summary>完整配置</summary>
+            <pre>
+              {JSON.stringify(
+                { ...settings, providers: caps.providers },
+                null,
+                2,
+              )}
+            </pre>
+          </details>
+        </>
+      )}
+    </>
+  );
+}
+const columns = [
+  ["name", "文件名"],
+  ["status", "状态"],
+  ["stage", "处理阶段"],
+  ["pipeline", "流水线"],
+  ["model", "识别模型"],
+  ["language", "源语言"],
+  ["device", "设备"],
+  ["priority", "优先级"],
+  ["created_at", "提交时间"],
+];
+function Info({
+  task: t,
+  tab,
+  download,
+}: {
+  task: Dict;
+  tab: string;
+  download: (a: Dict) => void;
+}) {
+  const e = t.effective,
+    q = t.request;
+  if (tab === "执行记录")
+    return (
+      <div className="history">
+        <div>
+          {Object.entries(t.stage_seconds).map(([s, v]) => (
+            <span key={s}>
+              {text(s)}　{String(v)} 秒
+            </span>
+          ))}
+        </div>
+        {t.attempts.map((a: Dict) => (
+          <p key={a.attempt}>
+            #{a.attempt}　{text(a.status)}　{when(a.started_at)} —{" "}
+            {when(a.ended_at)}　{text(a.error)}
+          </p>
+        ))}
+      </div>
+    );
+  if (tab === "生效参数" || tab === "提交内容")
+    return <pre>{JSON.stringify(tab === "生效参数" ? e : q, null, 2)}</pre>;
+  return (
+    <>
+      {t.error && <div className="error">{text(t.error)}</div>}
+      {t.warnings.map((w: string) => (
+        <div className="warn" key={w}>
+          {text(w)}
+        </div>
+      ))}
+      <div className="files">
+        <b>字幕文件</b>
+        {!t.artifacts.length
+          ? "暂无可下载文件"
+          : t.artifacts.map((a: Dict) => (
+              <button key={a.id} onClick={() => download(a)}>
+                <Icon name="download" />
+                {a.partial ? "部分译文 · " : ""}
+                {a.name} ({a.size} B)
+              </button>
+            ))}
+      </div>
+      <dl>
+        {Object.entries({
+          "任务 ID": t.id,
+          客户端标识: q.client_id || "—",
+          输入: q.input.path || t.input_name + "（上传）",
+          执行次数: t.attempt,
+          引擎: e.pipeline + " / " + e.model,
+          设备: e.device + " · " + e.threads + " 线程",
+          输出:
+            (q.translation.enabled
+              ? "原文 + 中文"
+              : q.task_type === "direct-to-english"
+                ? "直接转英文"
+                : "原文") +
+            " · " +
+            q.output.format,
+          开始时间: when(t.started_at),
+          结束时间: when(t.ended_at),
+          当前阶段: progress(t),
+        }).map(([k, v]) => (
+          <div key={k}>
+            <dt>{k}</dt>
+            <dd>{v}</dd>
+          </div>
+        ))}
+      </dl>
+    </>
+  );
+}
+function App() {
+  const access = useAccess();
+  if (access.problem)
+    return (
+      <main className="login">
+        {access.problem}
+        <button onClick={access.refresh}>重试</button>
+      </main>
+    );
+  if (!access.access) return <main>正在连接服务…</main>;
+  if (access.access.enabled && !access.access.authenticated)
+    return <Login refresh={access.refresh} />;
+  return <Workspace access={access} />;
+}
+function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
+  const [status, stats] = useState<Dict>(),
+    [settings, configure] = useState<Dict>(),
+    [caps, cap] = useState<Dict>(),
+    [list, rows] = useState<Dict>({ items: [], total: 0 }),
+    [id, select] = useState(""),
+    [detail, setDetail] = useState<Dict>(),
+    [filter, filterBy] = useState(""),
+    [term, type] = useState(""),
+    [search, query] = useState(""),
+    [page, offset] = useState(0),
+    [sort, order] = useState("created_at"),
+    [desc, direction] = useState(true),
+    [tick, refresh] = useState(0),
+    [tab, change] = useState("任务详情"),
+    [modal, open] = useState(""),
+    [busy, pending] = useState(false),
+    [err, error] = useState(""),
+    [failure, fail] = useState(""),
+    [collapsed, collapse] = useState(false);
+  const size = 50;
+  const reload = () => refresh((v) => v + 1);
+  const task = detail?.id === id ? detail : undefined;
+
+  useEffect(() => {
+    if (term === search) return;
+    const timer = setTimeout(() => {
+      query(term);
+      offset(0);
+      select("");
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [term, search]);
+  useEffect(() => {
     let live = true,
       timer: number;
     async function load() {
       try {
-        const [s, c, a, l, t] = await Promise.all([
+        const params = new URLSearchParams({
+          limit: String(size),
+          offset: String(page * size),
+          search,
+          sort,
+          descending: String(desc),
+          ...(filter && { status: filter }),
+        });
+        const [s, l, c, a] = await Promise.all([
           api("status"),
+          api("tasks?" + params),
           api("settings"),
           api("capabilities"),
-          api(
-            "tasks?limit=20&offset=" +
-              page * 20 +
-              (filter ? "&status=" + filter : ""),
-          ),
-          view === "详情" ? api("tasks/" + id) : null,
         ]);
         if (!live) return;
-        setStatus(s);
-        config(c);
-        cap(a);
+        stats(s);
         rows(l);
-        detail(t);
-        if (view === "概览" || view === "任务列表" || (t && !terminal(t)))
-          timer = window.setTimeout(load, 3000);
-      } catch (e) {
-        if (live) error(String(e));
+        configure(c);
+        cap(a);
+        fail("");
+        if (page && page * size >= l.total)
+          offset(Math.max(0, Math.ceil(l.total / size) - 1));
+        if (id && !l.items.some((t: Dict) => t.id === id)) select("");
+      } catch (ex) {
+        if (live) fail(String(ex));
       }
+      if (live) timer = window.setTimeout(load, 3000);
     }
     load();
     return () => {
       live = false;
       clearTimeout(timer);
     };
-  }, [allowed, view, page, filter, id, tick]);
-  function goto(v: string) {
-    go(v);
-    error("");
-    select("");
-    offset(0);
-    detail(undefined);
-    refresh((x) => x + 1);
-  }
-  function open(id: string) {
-    setId(id);
-    goto("详情");
-  }
-  async function action(a: string) {
-    if (
-      a === "delete" &&
-      !confirm("清除任务记录、上传副本和所有字幕？原始媒体不受影响。")
-    )
+  }, [filter, search, page, sort, desc, tick, id]);
+  useEffect(() => {
+    if (!id) {
+      setDetail(undefined);
       return;
+    }
+    let live = true,
+      timer: number;
+    async function load() {
+      try {
+        const t = await api("tasks/" + id);
+        if (live) setDetail(t);
+      } catch (ex) {
+        if (live) {
+          error(String(ex));
+          setDetail(undefined);
+        }
+      }
+      if (live) timer = window.setTimeout(load, 3000);
+    }
+    load();
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [id, tick]);
+  function show(name: string) {
+    error("");
+    open(name);
+  }
+  function choose(key: string) {
+    select(key);
+    error("");
+    collapse(false);
+  }
+  function submitted(key: string) {
+    show("");
+    filterBy("");
+    type("");
+    query("");
+    offset(0);
+    order("created_at");
+    direction(true);
+    choose(key);
+    change("任务详情");
+    reload();
+  }
+  async function action() {
+    pending(true);
+    error("");
+    const remove = modal === "清理任务";
     try {
-      await api("tasks/" + id + (a === "delete" ? "" : "/" + a), {
-        method: a === "delete" ? "DELETE" : "POST",
-      });
-      goto(a === "delete" ? "任务列表" : "详情");
-    } catch (e) {
-      error(String(e));
+      await api(
+        "tasks/" +
+          id +
+          (remove ? "" : modal === "取消任务" ? "/cancel" : "/retry"),
+        { method: remove ? "DELETE" : "POST" },
+      );
+      show("");
+      setDetail(undefined);
+      if (remove) select("");
+      reload();
+    } catch (ex) {
+      error(String(ex));
+    } finally {
+      pending(false);
     }
   }
   async function download(a: Dict) {
@@ -486,245 +819,343 @@ function App() {
       link.download = id + "-" + a.name;
       link.click();
       setTimeout(() => URL.revokeObjectURL(link.href), 30000);
-    } catch (e) {
-      error(String(e));
+    } catch (ex) {
+      error(String(ex));
     }
   }
-  if (problem)
-    return (
-      <main>
-        <p className="error">{problem}</p>
-        <button onClick={refreshAuth}>重试</button>
-      </main>
-    );
-  if (!access) return <main>正在连接服务…</main>;
-  if (!allowed) return <Login refresh={refreshAuth} />;
-  const counts = status.counts || {};
+  const counts = status?.counts || {},
+    total = states.reduce((n, s) => n + (counts[s] || 0), 0);
+  const retry = task?.translation_retry ? "重试翻译" : "重新执行";
+  const online = status?.ready && !failure;
   return (
-    <>
+    <main className="workspace">
       <header>
-        <nav>
-          <b>
-            WhisperJAV <small>HEADLESS</small>
-          </b>
-          {["概览", "任务列表", "服务设置"].map((v) => (
+        <strong>
+          <Icon name="wave" />
+          WhisperJAV <small>Headless</small>
+        </strong>
+        <span className="spacer" />
+        <a href="/docs" target="_blank" rel="noreferrer">
+          <Icon name="book" />
+          API 文档
+        </a>
+        <button disabled={!caps} onClick={() => show("服务设置")}>
+          <Icon name="settings" />
+          服务设置
+        </button>
+        {access.access?.enabled && (
+          <button onClick={access.logout}>退出</button>
+        )}
+      </header>
+      <nav>
+        <button
+          className="primary"
+          disabled={!caps}
+          onClick={() => show("提交任务")}
+        >
+          <Icon name="plus" />
+          提交任务
+        </button>
+        <i />
+        <button
+          disabled={
+            !task ||
+            terminal(task) ||
+            ["canceling", "finalizing"].includes(task.status)
+          }
+          onClick={() => show("取消任务")}
+        >
+          <Icon name="stop" />
+          取消任务
+        </button>
+        <button
+          disabled={
+            task?.status !== "failed" ||
+            (!task.input_available && !task.translation_retry)
+          }
+          onClick={() => show(retry)}
+        >
+          <Icon name="retry" />
+          {retry}
+        </button>
+        <button
+          disabled={!task || !terminal(task)}
+          onClick={() => show("清理任务")}
+        >
+          <Icon name="trash" />
+          清理任务
+        </button>
+        <i />
+        <button
+          onClick={() => {
+            error("");
+            reload();
+          }}
+        >
+          <Icon name="refresh" />
+          刷新
+        </button>
+        <span className="spacer" />
+        <label className="find">
+          <Icon name="search" />
+          <input
+            type="search"
+
+            placeholder="文件名、任务 ID 或客户端标识"
+            aria-label="搜索任务"
+            value={term}
+            maxLength={256}
+            onChange={(e) => type(e.target.value)}
+          />
+        </label>
+      </nav>
+      {(failure || (!modal && err)) && (
+        <div role="alert" className="error">
+          {failure || err}
+        </div>
+      )}
+      <div className="layout">
+        <aside>
+          <h2>任务状态</h2>
+          {["", ...states].map((s) => (
             <button
-              key={v}
-              onClick={() => goto(v)}
-              className={v === view ? "chosen" : ""}
+              key={s}
+              className={filter === s ? "chosen" : ""}
+              aria-pressed={filter === s}
+              onClick={() => {
+                filterBy(s);
+                offset(0);
+                select("");
+                error("");
+              }}
             >
-              {v}
+              {s ? <span className={"dot " + s} /> : <Icon name="list" />}
+              {s ? text(s) : "全部任务"}
+              <span className="spacer" />
+              <small>{s ? counts[s] || 0 : total}</small>
             </button>
           ))}
-          {access.enabled && <button onClick={logout}>退出</button>}
-        </nav>
-      </header>
-      <main>
-        <section>
-          <h1>{view === "详情" ? "任务详情" : view}</h1>
-          {view !== "提交任务" && (
-            <button className="primary" onClick={() => goto("提交任务")}>
-              ＋ 提交任务
-            </button>
-          )}
-        </section>
-        {err && (
-          <p className="error">
-            {err} <button onClick={() => goto(view)}>刷新</button>
-          </p>
-        )}
-        {settings && caps && (
-          <>
-            {view === "概览" && (
-              <>
-                <p>
-                  <i className={status.ready ? "on" : ""} />{" "}
-                  {status.ready ? "服务已就绪" : "引擎未就绪"} · WhisperJAV{" "}
-                  {caps.version} · {caps.devices.join(" / ").toUpperCase()}
-                </p>
-                <div className="metrics">
-                  {Object.entries({
-                    执行中: Object.values(
-                      status.active as Record<string, number>,
-                    ).reduce((a, b) => a + b, 0),
-                    排队中: counts.queued,
-                    已完成: counts.succeeded,
-                    失败: counts.failed,
-                  }).map(([k, v]) => (
-                    <div className="card" key={k}>
-                      {k}
-                      <strong>{v || 0}</strong>
-                    </div>
+        </aside>
+        <div className="pane">
+          <div className="tableScroll">
+            <table aria-label="任务列表">
+              <thead>
+                <tr>
+                  {columns.map(([k, title]) => (
+                    <th
+                      key={k}
+                      aria-sort={
+                        sort === k
+                          ? desc
+                            ? "descending"
+                            : "ascending"
+                          : "none"
+                      }
+                    >
+                      <button
+                        onClick={() => {
+                          order(k);
+                          direction(k === sort ? !desc : false);
+                          offset(0);
+                          select("");
+                        }}
+                      >
+                        {title}
+                        {sort === k ? (desc ? " ▾" : " ▴") : ""}
+                      </button>
+                    </th>
                   ))}
-                </div>
-                <p>
-                  并发上限　CPU {status.limits.cpu}　GPU {status.limits.cuda}
-                  　翻译 {status.limits.translation}
-                </p>
+                </tr>
+              </thead>
+              <tbody>
+                {list.items.map((t: Dict) => (
+                  <tr
+                    key={t.id}
+                    aria-selected={id === t.id}
+                    tabIndex={0}
+                    onClick={() => choose(t.id)}
+                    onKeyDown={(ev) => {
+                      if (ev.key === "Enter" || ev.key === " ") {
+                        ev.preventDefault();
+                        choose(t.id);
+                      }
+                      if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+                        ev.preventDefault();
+                        const next =
+                          ev.key === "ArrowDown"
+                            ? ev.currentTarget.nextElementSibling
+                            : ev.currentTarget.previousElementSibling;
+                        if (next instanceof HTMLElement) {
+                          next.focus();
+                          next.click();
+                        }
+                      }
+                    }}
+                  >
+                    <td title={t.input_name}>{t.input_name}</td>
+                    <td>
+                      <Badge t={t} />
+                      {(t.error || t.warnings.length > 0) && (
+                        <span
+                          className="warn"
+                          title={[t.error, ...t.warnings]
+                            .filter(Boolean)
+                            .map(text)
+                            .join("、")}
+                        >
+                          {" "}
+                          ⚠
+                        </span>
+                      )}
+                    </td>
+                    <td title={progress(t)}>{progress(t)}</td>
+                    <td>{t.effective.pipeline}</td>
+                    <td title={t.effective.model}>{t.effective.model}</td>
+                    <td>{text(t.effective.language)}</td>
+                    <td>{t.effective.device}</td>
+                    <td>{t.priority}</td>
+                    <td>{when(t.created_at)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {!list.items.length && (
+              <div className="empty">
+                {!status ? (
+                  "正在读取任务…"
+                ) : filter || search ? (
+                  "没有匹配的任务"
+                ) : (
+                  <>
+                    暂无任务，点击{" "}
+                    <button disabled={!caps} onClick={() => show("提交任务")}>
+                      提交任务
+                    </button>{" "}
+                    添加音频或视频
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+          <div className="pager">
+            共 {list.total} 项 <span className="spacer" />
+            {list.total > size && (
+              <>
+                <button disabled={!page} onClick={() => offset(page - 1)}>
+                  上一页
+                </button>
+                {page + 1} / {Math.ceil(list.total / size)}
+                <button
+                  disabled={(page + 1) * size >= list.total}
+                  onClick={() => offset(page + 1)}
+                >
+                  下一页
+                </button>
               </>
             )}
-            {["概览", "任务列表"].includes(view) && (
-              <div className="card">
-                <section>
-                  <h2>
-                    {view === "概览" ? "最近任务" : "全部任务"} · {list.total}
-                  </h2>
-                  <Select
-                    title=""
-                    options={states}
-                    blank="全部状态"
-                    change={(v) => {
-                      select(v);
-                      offset(0);
+          </div>
+          {id && (
+            <section className="inspector">
+              <div className="tabs">
+                {["任务详情", "生效参数", "提交内容", "执行记录"].map((v) => (
+                  <button
+                    key={v}
+                    className={tab === v && !collapsed ? "chosen" : ""}
+                    onClick={() => {
+                      change(v);
+                      collapse(false);
                     }}
-                    value={filter}
-                  />
-                </section>
-                {!list.items.length && (
-                  <p className="empty">没有符合条件的任务</p>
-                )}
-                {list.items.map((t: Dict) => (
-                  <button className="row" key={t.id} onClick={() => open(t.id)}>
-                    <div>
-                      {t.input_name}
-                      <small>{when(t.created_at)}</small>
-                    </div>
-                    <div>
-                      {t.effective.pipeline}
-                      <small>{t.effective.model}</small>
-                    </div>
-                    <span>{progress(t)}</span>
-                    <Badge t={t} />
-                  </button>
-                ))}
-                {list.total > 20 && (
-                  <section>
-                    <button disabled={!page} onClick={() => offset(page - 1)}>
-                      上一页
-                    </button>
-                    {page + 1}
-                    <button
-                      disabled={(page + 1) * 20 >= list.total}
-                      onClick={() => offset(page + 1)}
-                    >
-                      下一页
-                    </button>
-                  </section>
-                )}
-              </div>
-            )}
-            {view === "提交任务" && (
-              <Submit settings={settings} caps={caps} done={open} />
-            )}
-            {view === "详情" && task && (
-              <div className="card">
-                <section>
-                  <h2>{task.input_name}</h2>
-                  <Badge t={task} />
-                </section>
-                <p>{task.id}</p>
-                <p>
-                  {progress(task)} · 第 {task.attempt} 次执行 ·{" "}
-                  {when(task.created_at)}
-                </p>
-                <p>
-                  {task.request.input.path || "上传音频"} ·{" "}
-                  {task.effective.device} · {task.effective.threads} 线程
-                </p>
-                {task.error && <p className="error">{text(task.error)}</p>}
-                {task.warnings.map((w: string) => (
-                  <p className="warn" key={w}>
-                    {text(w)}
-                  </p>
-                ))}
-                {task.artifacts.map((a: Dict) => (
-                  <button key={a.id} onClick={() => download(a)}>
-                    ↓ {a.partial ? "部分译文 · " : ""}
-                    {a.name} · {a.size} B
-                  </button>
-                ))}
-                <details>
-                  <summary>生效参数和提交内容</summary>
-                  <pre>
-                    {JSON.stringify([task.effective, task.request], null, 2)}
-                  </pre>
-                </details>
-                <details>
-                  <summary>执行记录</summary>
-                  {Object.entries(task.stage_seconds || {}).map(([s, v]) => (
-                    <p key={s}>
-                      {text(s)} · {String(v)} 秒
-                    </p>
-                  ))}
-                  {task.attempts.map((a: Dict) => (
-                    <p key={a.attempt}>
-                      #{a.attempt} {text(a.status)}　{when(a.started_at)} —{" "}
-                      {when(a.ended_at)}　{text(a.error)}
-                    </p>
-                  ))}
-                </details>
-                {!terminal(task) && (
-                  <button
-                    disabled={["canceling", "finalizing"].includes(task.status)}
-                    onClick={() => action("cancel")}
                   >
-                    取消任务
+                    {v}
                   </button>
-                )}
-                {task.status === "failed" && (
-                  <button
-                    disabled={!task.input_available && !task.translation_retry}
-                    onClick={() => action("retry")}
-                  >
-                    {task.translation_retry ? "重试翻译" : "重新执行"}
-                  </button>
-                )}
-                {terminal(task) && (
-                  <button className="danger" onClick={() => action("delete")}>
-                    清理任务
-                  </button>
-                )}
+                ))}
+                <span className="spacer" />
+                <button onClick={() => collapse(!collapsed)}>
+                  {collapsed ? "展开" : "收起"}
+                </button>
               </div>
-            )}
-            {view === "服务设置" && (
-              <>
-                <AccessSettings access={access} refresh={refreshAuth} />
-                <div className="card">
-                  <h2>ASR 引擎选项</h2>
-                  <p>
-                    在提交任务时选择识别流水线。下方列出服务支持的模式和本机可用情况。
-                  </p>
-                  {Object.entries(caps.pipelines).map(
-                    ([k, p]: [string, any]) => (
-                      <details key={k}>
-                        <summary>
-                          {k} ·{" "}
-                          {p.available
-                            ? "可用"
-                            : "缺少 " + p.missing.join("、")}
-                        </summary>
-                        <pre>{JSON.stringify(p, null, 2)}</pre>
-                      </details>
-                    ),
+              {!collapsed && (
+                <div className="details">
+                  {task ? (
+                    <Info task={task} tab={tab} download={download} />
+                  ) : (
+                    "正在读取详情…"
                   )}
                 </div>
-                <div className="card">
-                  <h2>服务配置 · 只读</h2>
-                  <pre>
-                    {JSON.stringify(
-                      { ...settings, providers: caps.providers },
-                      null,
-                      2,
-                    )}
-                  </pre>
-                  <a href="/docs">API 文档 ↗</a>
-                </div>
-              </>
-            )}
+              )}
+            </section>
+          )}
+        </div>
+      </div>
+      <footer>
+        <span className={"dot " + (online ? "succeeded" : "failed")} />
+        {failure
+          ? "连接异常"
+          : online
+            ? "服务已就绪"
+            : status
+              ? "服务未就绪"
+              : "连接中"}
+        {status && (
+          <>
+            {[...status.devices, "translation"].map((k) => (
+              <span key={k}>
+                {k === "translation" ? "翻译" : k.toUpperCase()}{" "}
+                {status.active[k] || 0}/{status.limits[k]}
+              </span>
+            ))}
+            <span className="wide">
+              每任务 {settings?.execution.cpu_threads_per_task} 线程
+            </span>
+            <span className="spacer" />
+            <span>{access.access?.enabled ? "已登录" : "未启用鉴权"}</span>
+            <span className="wide">WhisperJAV {caps?.version}</span>
           </>
         )}
-      </main>
-    </>
+      </footer>
+      {modal && (
+        <Modal title={modal} close={() => show("")} busy={busy}>
+          {modal === "提交任务" ? (
+            <Submit
+              caps={caps!}
+              settings={settings!}
+              done={submitted}
+              pending={pending}
+            />
+          ) : modal === "服务设置" ? (
+            <Options caps={caps!} settings={settings!} access={access} />
+          ) : (
+            <>
+              <p>
+                <b>{task?.input_name}</b>
+              </p>
+              <p>
+                {modal === "清理任务"
+                  ? "将永久移除任务记录、上传副本和所有字幕。服务端原始媒体不受影响。"
+                  : modal === "取消任务"
+                    ? "确认停止该任务？取消后如需再次处理，请重新提交。"
+                    : modal === "重试翻译"
+                      ? "将原文字幕重新发送到已配置的翻译服务。"
+                      : "将使用原参数重新排队执行。"}
+              </p>
+              {err && <p className="error">{err}</p>}
+              <div className="buttons">
+                <button
+                  className={modal === "清理任务" ? "danger" : "primary"}
+                  disabled={busy || !task}
+                  onClick={action}
+                >
+                  确认{modal}
+                </button>
+                <button disabled={busy} onClick={() => show("")}>
+                  返回
+                </button>
+              </div>
+            </>
+          )}
+        </Modal>
+      )}
+    </main>
   );
 }
 createRoot(document.getElementById("root")!).render(<App />);

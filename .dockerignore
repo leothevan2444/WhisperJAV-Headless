@@ -14,3 +14,6 @@
 !web/index.html
 !web/tsconfig.json
 **/__pycache__
+
+!docs/
+!docs/tasks.md

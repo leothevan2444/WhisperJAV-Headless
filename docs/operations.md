@@ -18,6 +18,8 @@
 | GET | /tasks/{id}/artifacts/{artifact_id} | 下载当前关联的产物 |
 | DELETE | /tasks/{id} | 清理终态记录、上传副本和任务产物 |
 
+任务列表支持 search 按文件名、任务 ID 或 client_id 子串搜索，可与 status 筛选组合。sort 可选 created_at、name、priority、status、stage、pipeline、model、device、language。descending 默认 true。先筛选和排序，再按 limit 和 offset 分页。
+
 状态码 401 表示密钥不正确，404 表示资源不存在，409 表示当前状态或幂等键冲突，413 表示超限，422 表示输入或参数无效。启用鉴权后，程序请求使用 `Authorization: Bearer <API Key>`，浏览器可使用登录会话。健康检查、静态界面和 API 文档可匿名访问。/healthz 检查进程，/readyz 检查设备和至少一条基本可用流水线，不能替代具体任务的依赖验证。
 
 调用方可提交 client_id、priority（-100 到 100）和请求头 Idempotency-Key。相同键和请求重用已有任务，键保留至删除任务。同一服务上的调用方可以管理所有任务。

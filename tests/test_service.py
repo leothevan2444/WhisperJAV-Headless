@@ -157,7 +157,14 @@ def test_validation(client, env):
     )
     assert client.get(url).status_code == 200
     assert "hidden" not in client.get(API + "/settings").text
-    assert client.get("/openapi.json").status_code == 200
+    spec = client.get("/openapi.json").json()
+    post = spec["paths"][url]["post"]
+    assert "/docs/tasks" in post["description"]
+    assert "Idempotency-Key" in client.get("/docs/tasks").text
+    for example in post["requestBody"]["content"]["application/json"][
+        "examples"
+    ].values():
+        Submit.model_validate(example["value"])
     assert client.get("/readyz").status_code == 200
     assert client.post(url, files={"file": ("bad.wav", b"evil")}).status_code == 422
     assert (
@@ -373,3 +380,24 @@ def test_access_flow(env):
         assert c.get(url).status_code == 200
         assert c.post(auth + "enable", json=pw).status_code == 200
         assert c.get(url, headers=bearer(new)).status_code == 401
+
+
+def test_search_and_sort(client, env):
+    for priority in [2, 7, 3]:
+        assert (
+            client.post(
+                url, json=dict(env[2], client_id=f"job_{priority}", priority=priority)
+            ).status_code
+            == 202
+        )
+    result = client.get(url + "?search=FILE.wav&limit=1&sort=priority&offset=1").json()
+    assert result["total"] == 3 and result["items"][0]["priority"] == 3
+    assert client.get(url + "?search=JOB_7").json()["total"] == 1
+    assert client.get(url + "?search=%25").json()["total"] == 0
+    assert (
+        client.get(url + "?sort=priority&descending=false").json()["items"][0][
+            "priority"
+        ]
+        == 2
+    )
+    assert client.get(url + "?sort=unknown").status_code == 422

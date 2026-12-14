@@ -39,6 +39,7 @@ with tempfile.TemporaryDirectory() as tmp:
             docs.goto(page.url + "docs")
             docs.locator(".swagger-ui .opblock").first.wait_for(timeout=12000)
             assert docs.locator(".swagger-ui .opblock").count() >= 15
+            docs.locator('a[href="/docs/tasks"]').first.wait_for()
             docs.close()
 
             def click(name):
@@ -59,6 +60,7 @@ with tempfile.TemporaryDirectory() as tmp:
             fill("确认 Web 密码")
             click("确认启用鉴权")
             old = reveal()
+            click("关闭窗口")
             click("退出")
             fill("Web 访问密码")
             click("登录")
@@ -72,9 +74,10 @@ with tempfile.TemporaryDirectory() as tmp:
             fill("当前 Web 密码")
             click("确认关闭鉴权")
             page.get_by_text("启用鉴权", exact=True).wait_for()
-            click("概览")
+            click("ASR 引擎选项")
+            page.keyboard.press("Escape")
             page.get_by_text("服务已就绪", exact=False).wait_for()
-            page.get_by_text("＋ 提交任务").click()
+            page.locator("nav").get_by_text("提交任务").click()
             page.get_by_label("路径").fill(str(root / "inputs" / "demo.wav"))
             page.get_by_text("加入队列").click()
             page.locator(".badge.succeeded").wait_for()
@@ -82,12 +85,34 @@ with tempfile.TemporaryDirectory() as tmp:
                 page.get_by_text("original.srt", exact=False).click()
             assert "hello" in info.value.path().read_text()
             page.set_viewport_size({"width": 375, "height": 800})
-            for title in ["任务列表", "服务设置", "概览"]:
-                page.get_by_role("button", name=title, exact=True).click()
-                page.wait_for_timeout(350)
+            assert page.locator("aside button").evaluate_all(
+                "items=>items.every(el=>el.scrollWidth<=el.clientWidth)"
+            )
+            click("执行记录")
+            click("收起")
+            click("展开")
+            for title in ["服务设置", "提交任务"]:
+                click(title)
                 assert page.evaluate(
                     "document.documentElement.scrollWidth <= innerWidth"
-                ), title
+                )
+                assert page.locator("dialog .content").evaluate(
+                    "el=>el.scrollWidth<=el.clientWidth"
+                )
+                page.keyboard.press("Escape")
+            search = page.get_by_label("搜索任务")
+            search.fill("no-match")
+            page.get_by_text("没有匹配的任务").wait_for()
+            search.fill("demo")
+            page.get_by_role("columnheader", name="文件名").click()
+            page.locator("tbody tr").first.click()
+            click("任务详情")
+            click("清理任务")
+            click("返回")
+            assert page.locator("tbody tr").count() == 1
+            click("清理任务")
+            click("确认清理任务")
+            page.get_by_text("没有匹配的任务").wait_for()
             browser.close()
     finally:
         server.should_exit = True
