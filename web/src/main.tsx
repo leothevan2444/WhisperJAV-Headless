@@ -1,3 +1,4 @@
+import { AccessSettings, Login, useAccess } from "./access";
 import React, { useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import "./style.css";
@@ -68,11 +69,11 @@ async function api(path: string, init: RequestInit = {}, blob = false) {
   const r = await fetch("/api/v1/" + path, {
     ...init,
     headers: {
-      Authorization: "Bearer " + sessionStorage.token,
       ...init.headers,
     },
   });
   if (!r.ok) {
+    if (r.status === 401) window.dispatchEvent(new Event("auth-required"));
     const d = await r.json().catch(() => ({}));
     throw Error(
       typeof d.detail === "string"
@@ -396,8 +397,9 @@ function progress(t: Dict) {
   );
 }
 function App() {
-  const [token, login] = useState(sessionStorage.token || ""),
-    [view, go] = useState("概览"),
+  const { access, refresh: refreshAuth, logout, problem } = useAccess();
+  const allowed = access && (!access.enabled || access.authenticated);
+  const [view, go] = useState("概览"),
     [id, setId] = useState(""),
     [status, setStatus] = useState<Dict>({}),
     [settings, config] = useState<Dict>(),
@@ -409,7 +411,13 @@ function App() {
     [err, error] = useState(""),
     [tick, refresh] = useState(0);
   useEffect(() => {
-    if (!token) return;
+    if (!allowed) {
+      config(undefined);
+      cap(undefined);
+      detail(undefined);
+      rows({ items: [] });
+      return;
+    }
     let live = true,
       timer: number;
     async function load() {
@@ -442,7 +450,7 @@ function App() {
       live = false;
       clearTimeout(timer);
     };
-  }, [token, view, page, filter, id, tick]);
+  }, [allowed, view, page, filter, id, tick]);
   function goto(v: string) {
     go(v);
     error("");
@@ -454,13 +462,6 @@ function App() {
   function open(id: string) {
     setId(id);
     goto("详情");
-  }
-  function logout() {
-    sessionStorage.removeItem("token");
-    login("");
-    config(undefined);
-    cap(undefined);
-    goto("概览");
   }
   async function action(a: string) {
     if (
@@ -489,25 +490,15 @@ function App() {
       error(String(e));
     }
   }
-  if (!token)
+  if (problem)
     return (
-      <form
-        className="login card"
-        onSubmit={(e) => {
-          e.preventDefault();
-          sessionStorage.token = new FormData(e.currentTarget).get("key");
-          login(sessionStorage.token);
-        }}
-      >
-        <b>WhisperJAV</b>
-        <h1>任务管理</h1>
-        <label>
-          服务访问密钥
-          <input name="key" type="password" required />
-        </label>
-        <button className="primary">连接服务</button>
-      </form>
+      <main>
+        <p className="error">{problem}</p>
+        <button onClick={refreshAuth}>重试</button>
+      </main>
     );
+  if (!access) return <main>正在连接服务…</main>;
+  if (!allowed) return <Login refresh={refreshAuth} />;
   const counts = status.counts || {};
   return (
     <>
@@ -525,7 +516,7 @@ function App() {
               {v}
             </button>
           ))}
-          <button onClick={logout}>退出</button>
+          {access.enabled && <button onClick={logout}>退出</button>}
         </nav>
       </header>
       <main>
@@ -697,8 +688,12 @@ function App() {
             )}
             {view === "服务设置" && (
               <>
+                <AccessSettings access={access} refresh={refreshAuth} />
                 <div className="card">
-                  <h2>已安装引擎</h2>
+                  <h2>ASR 引擎选项</h2>
+                  <p>
+                    在提交任务时选择识别流水线。下方列出服务支持的模式和本机可用情况。
+                  </p>
                   {Object.entries(caps.pipelines).map(
                     ([k, p]: [string, any]) => (
                       <details key={k}>

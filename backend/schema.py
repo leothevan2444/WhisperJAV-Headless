@@ -14,7 +14,6 @@ class Strict(BaseModel):
 class Server(Strict):
     host: str = "0.0.0.0"
     port: PositiveInt = 8080
-    api_key_env: str = "HEADLESS_API_KEY"
 
 
 class Storage(Strict):

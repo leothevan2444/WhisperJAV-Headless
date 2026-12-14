@@ -36,7 +36,6 @@ run_check() {
     -u "$(id -u):$(id -g)" --tmpfs /tmp \
     --tmpfs "/data:uid=$(id -u),gid=$(id -g)" \
     --tmpfs "/cache:uid=$(id -u),gid=$(id -g)" \
-    -e HEADLESS_API_KEY=offline-test \
     -v "$PWD/tests:/tests:ro" -v "$PWD/benchmark/clips:/media:ro" \
     -v "$PWD/benchmark/models:/models:ro" \
     whisperjav-headless:cpu /api/bin/python "$@"

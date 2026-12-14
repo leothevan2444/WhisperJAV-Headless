@@ -24,7 +24,11 @@ def api(path, body=None):
         body,
         headers={
             "Content-Type": "application/json",
-            "Authorization": "Bearer " + os.environ["HEADLESS_API_KEY"],
+            **(
+                {"Authorization": "Bearer " + key}
+                if (key := os.getenv("HEADLESS_API_KEY"))
+                else {}
+            ),
         },
     )
     with u.urlopen(r) as res:

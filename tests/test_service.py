@@ -51,7 +51,6 @@ def wav():
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    monkeypatch.setenv("HEADLESS_API_KEY", "test")
     monkeypatch.setenv("PROVIDER_SECRET", "hidden")
     monkeypatch.setattr(backend.runtime, "worker", str(fake))
     c = settings()
@@ -86,14 +85,13 @@ def env(tmp_path, monkeypatch):
     return c, Fake(c), dict(input=dict(type="path", path=str(root / "file.wav")))
 
 
-headers = {"Authorization": "Bearer test"}
 url = API + "/tasks"
 
 
 @pytest.fixture
 def client(env):
     c, e, q = env
-    with TestClient(create_app(c, e), headers=headers) as h:
+    with TestClient(create_app(c, e)) as h:
         yield h
 
 
@@ -157,7 +155,7 @@ def test_validation(client, env):
         ).status_code
         == 422
     )
-    assert client.get(url, headers={"Authorization": ""}).status_code == 401
+    assert client.get(url).status_code == 200
     assert "hidden" not in client.get(API + "/settings").text
     assert client.get("/openapi.json").status_code == 200
     assert client.get("/readyz").status_code == 200
@@ -323,3 +321,55 @@ def test_config_and_timeout(client, env):
         ).status_code
         == 422
     )
+
+
+def test_access_flow(env):
+    cfg, engine, _ = env
+    auth = API + "/auth/"
+    pw = {"password": "test password"}
+
+    def bearer(key):
+        return {"Authorization": "Bearer " + key}
+
+    with TestClient(create_app(cfg, engine)) as c:
+        assert c.get(url).status_code == 200
+        assert (
+            c.post(
+                auth + "enable", json=pw, headers={"Origin": "https://other.invalid"}
+            ).status_code
+            == 403
+        )
+        assert c.post(auth + "enable", json={"password": " "}).status_code == 422
+        assert c.post(auth + "enable", json=pw).json() == {"changed": True}
+        key = c.post(auth + "reveal")
+        assert "no-store" in key.headers["cache-control"]
+        old = key.json()["api_key"]
+        assert old not in c.get(auth + "status").text
+        assert c.get(url, headers=bearer("wrong")).status_code == 401
+        assert c.post(auth + "rotate", json={"password": "bad"}).status_code == 403
+        assert c.post(auth + "rotate", json=pw).status_code == 200
+        assert c.get(url, headers=bearer(old)).status_code == 401
+        new = c.post(auth + "reveal").json()["api_key"]
+        assert (
+            c.post(
+                auth + "password", json=dict(**pw, new_password="changed")
+            ).status_code
+            == 200
+        )
+        assert c.get(url, headers=bearer(new)).status_code == 200
+        cookie = c.cookies.get("wj_session")
+    with TestClient(create_app(cfg, engine)) as c:
+        assert c.get(url, headers={"cookie": "wj_session=" + cookie}).status_code == 401
+        assert c.get(url, headers=bearer(new)).status_code == 200
+        assert c.post(auth + "reveal", headers=bearer(new)).status_code == 401
+        assert c.post(auth + "login", json=pw).status_code == 403
+        pw["password"] = "changed"
+        assert c.post(auth + "login", json=pw).status_code == 200
+        assert c.post(auth + "reveal").json()["api_key"] == new
+        assert c.post(auth + "logout").status_code == 200
+        assert c.get(url).status_code == 401
+        assert c.post(auth + "login", json=pw).status_code == 200
+        assert c.post(auth + "disable", json=pw).status_code == 200
+        assert c.get(url).status_code == 200
+        assert c.post(auth + "enable", json=pw).status_code == 200
+        assert c.get(url, headers=bearer(new)).status_code == 401

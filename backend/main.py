@@ -1,8 +1,6 @@
 import asyncio
 import hashlib
 import json
-import os
-import secrets
 import shutil
 import uuid
 from collections import Counter
@@ -11,13 +9,14 @@ from datetime import datetime
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
-from swagger_ui_bundle import swagger_ui_path
 
+from . import auth
 from .files import AUDIO, VIDEO, inspect
 from .runtime import Runtime
 from .schema import Submit, require, settings
@@ -41,14 +40,32 @@ class Guard:
             return await self.app(scope, receive, send)
         req = Request(scope)
         if scope["path"].startswith("/api/"):
-            token = os.environ.get(self.cfg.server.api_key_env, "")
-            if not token or not secrets.compare_digest(
-                req.headers.get("authorization", "").encode(),
-                ("Bearer " + token).encode(),
+            path = scope["path"]
+            access = scope["app"].state.access
+            origin = req.headers.get("origin")
+            if req.method not in ("GET", "HEAD", "OPTIONS") and (
+                (origin and origin != f"{req.url.scheme}://{req.headers.get('host')}")
+                or req.headers.get("sec-fetch-site") in ("cross-site", "same-site")
             ):
-                return await JSONResponse({"detail": "访问密钥无效"}, 401)(
+                return await JSONResponse({"detail": "不允许跨站写入"}, 403)(
                     scope, receive, send
                 )
+            if path not in (
+                auth.PREFIX + "/status",
+                auth.PREFIX + "/login",
+                auth.PREFIX + "/logout",
+            ) and not access.authorized(req):
+                return await JSONResponse(
+                    {"detail": "请登录或提供有效的 API Key"}, 401
+                )(scope, receive, send)
+            if path.startswith(auth.PREFIX + "/"):
+                original_send = send
+
+                async def send(message):
+                    if message["type"] == "http.response.start":
+                        message["headers"].append((b"cache-control", b"no-store"))
+                    await original_send(message)
+
         size = 0
         limit = 1024 * 1024
         if req.headers.get("content-type", "").startswith("multipart/form-data"):
@@ -72,11 +89,10 @@ def create_app(cfg=None, engine=None):
     @asynccontextmanager
     async def lifetime(app):
         nonlocal rt
-        if not os.environ.get(c.server.api_key_env):
-            raise RuntimeError("HEADLESS_API_KEY missing")
         rt = Runtime(c, engine)
         rt.recover()
         app.state.runtime = rt
+        app.state.access = auth.Access(rt.db, rt.root / "database" / "access.secret")
         loop = asyncio.create_task(rt.loop())
         try:
             yield
@@ -95,15 +111,21 @@ def create_app(cfg=None, engine=None):
         redoc_url=None,
     )
     app.add_middleware(Guard, cfg=c)
-    app.mount("/swagger", StaticFiles(directory=swagger_ui_path))
+    app.include_router(auth.router)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request, exc):
+        return JSONResponse(
+            {"detail": [{"loc": e["loc"], "msg": e["msg"]} for e in exc.errors()]}, 422
+        )
 
     @app.get("/docs", include_in_schema=False)
     async def docs():
         return get_swagger_ui_html(
             openapi_url="/openapi.json",
             title=app.title,
-            swagger_js_url="/swagger/swagger-ui-bundle.js",
-            swagger_css_url="/swagger/swagger-ui.css",
+            swagger_js_url="/swagger5/swagger-ui-bundle.js",
+            swagger_css_url="/swagger5/swagger-ui.css",
             swagger_favicon_url="data:,",
             swagger_ui_parameters={"validatorUrl": None},
         )
@@ -300,9 +322,14 @@ def create_app(cfg=None, engine=None):
         s = Submit.model_json_schema(ref_template="#/components/schemas/{model}")
         comp.setdefault("schemas", {}).update(s.pop("$defs", {}))
         for path, ops in doc["paths"].items():
-            if path.startswith(API):
+            if path.startswith(API) and not path.startswith(auth.PREFIX):
                 for op in ops.values():
-                    op["security"] = [{"token": []}]
+                    op["security"] = (
+                        [{"token": []}]
+                        if getattr(app.state, "access", None)
+                        and app.state.access.record
+                        else [{}, {"token": []}]
+                    )
         post = doc["paths"][API + "/tasks"]["post"]
         post["parameters"] = [
             {"name": "Idempotency-Key", "in": "header", "schema": {"type": "string"}}
@@ -326,6 +353,9 @@ def create_app(cfg=None, engine=None):
                 },
             },
         }
+        doc["info"]["description"] = (
+            "默认无需鉴权。启用后，程序调用使用 Bearer API Key，浏览器可使用已登录会话。访问控制变更需要 Web 密码。"
+        )
         return doc
 
     app.openapi = schema

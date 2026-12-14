@@ -283,3 +283,23 @@ pre {
     margin: 12vh 16px;
   }
 }
+.buttons {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.keybox {
+  background: #eff9f7;
+  padding: 16px;
+  border-radius: 10px;
+}
+.keybox strong {
+  font-size: 17px;
+}
+.keybox input {
+  font-family: monospace;
+  margin-bottom: 12px;
+}
+.keybox button {
+  margin: 3px;
+}

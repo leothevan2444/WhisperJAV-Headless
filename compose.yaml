@@ -13,7 +13,6 @@ services:
     tmpfs:
       - /tmp:size=1g,mode=1777
     environment:
-      HEADLESS_API_KEY: ${HEADLESS_API_KEY:?set HEADLESS_API_KEY}
       HEADLESS_CONFIG: /config/server.yaml
     ports:
       - "${BIND:-127.0.0.1}:8080:8080"

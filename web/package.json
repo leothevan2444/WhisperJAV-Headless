@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "tsc --noEmit && vite build"
+    "build": "tsc --noEmit && vite build && mkdir -p dist/swagger5 && cp node_modules/swagger-ui-dist/swagger-ui-bundle.js node_modules/swagger-ui-dist/swagger-ui.css node_modules/swagger-ui-dist/LICENSE node_modules/swagger-ui-dist/NOTICE dist/swagger5/"
   },
   "dependencies": {
     "react": "^19.2.0",
@@ -13,6 +13,7 @@
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
     "prettier": "^3.10.3",
+    "swagger-ui-dist": "5.36.0",
     "typescript": "^5.9.0",
     "vite": "^7.2.0"
   }

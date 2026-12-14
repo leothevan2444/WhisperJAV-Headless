@@ -9,7 +9,7 @@ Linux 单机字幕任务服务。FastAPI、SQLite 持久化队列、中文 Web �
 需要 Linux、Docker Engine 与支持 Compose v2 语法的 Docker Compose。初次构建会从 GitHub、PyPI、PyTorch 及 npm 下载公开依赖，镜像不包含模型和媒体。CPU 构建在 x86-64 上测试。建议为构建和镜像预留至少 25 GiB 磁盘，首个日语模型任务预留 8 GiB 以上可用内存。
 
 1. 准备模型目录，将 `TransWithAI/whisper-ja-1.5B-ct2` 的完整本地快照放在 `models/ja/`，含 config.json、model.bin、tokenizer.json、vocabulary.json 等。只使用受信任的模型文件。已有本地基准缓存时可直接把 MODEL_DIR 指向其 models 目录，无须重复下载。
-2. 复制 `.env.example` 为 `.env`，填入 `openssl rand -hex 32` 生成的 HEADLESS_API_KEY，设置 MODEL_DIR 和 MEDIA_DIR 为宿主机目录。默认进程 UID/GID 为 10001:10001，需要对挂载目录有读取和遍历权限。不要给媒体目录写权限。
+2. 复制 `.env.example` 为 `.env`，设置 MODEL_DIR 和 MEDIA_DIR 为宿主机目录。默认进程 UID/GID 为 10001:10001，需要对挂载目录有读取和遍历权限。不要给媒体目录写权限。
 3. 根据需要复制 `config/example.yaml` 为 `config/local.yaml`，在 .env 设置 CONFIG_FILE=./config/local.yaml。修改配置后重建服务容器，已有数据库和产物保留在命名卷。
 
 ```bash
@@ -18,11 +18,15 @@ docker compose logs -f headless
 curl http://127.0.0.1:8080/readyz
 ```
 
-浏览器打开 http://127.0.0.1:8080 ，用服务密钥登录。API 文档在 /docs，OpenAPI 在 /openapi.json。通过 SSH 时可使用 `ssh -L 8080:127.0.0.1:8080 user@server`。监听默认仅限宿主机回环。如需内网访问，修改 BIND 或配置 HTTPS 反向代理。部署时避免在明文公网中传输密钥或文件。
+浏览器打开 http://127.0.0.1:8080 ，默认无需登录。API 文档在 /docs，OpenAPI 在 /openapi.json。通过 SSH 时可使用 `ssh -L 8080:127.0.0.1:8080 user@server`。监听默认仅限宿主机回环。如需内网访问，修改 BIND 或配置 HTTPS 反向代理。部署时避免在明文公网中传输密钥或文件。
+
+**首次启动和升级默认关闭鉴权。** 任何能连接服务的人都可以操作任务、下载字幕和设置密码。建议先通过本机访问「服务设置 → 访问控制」，设置 Web 密码并启用鉴权，再将 `BIND` 改为内网地址或 `0.0.0.0` 并重建容器。自定义配置升级时删除旧的 `server.api_key_env`，旧服务端环境变量 `HEADLESS_API_KEY` 不再生效。
+
+启用后系统自动生成 API Key。登录后可在设置页点击「显示」查看和复制，默认仅显示尾号。重新生成会立即使旧 Key 失效。修改 Web 密码保留当前 Key。详见[运维说明](docs/operations.md)。
 
 ## 提交与查询
 
-下例假设客户端已设置环境变量 HEADLESS_API_KEY。服务端路径使用容器内的 /media，上传文件使用客户端本地路径。幂等键由客户端为每次新请求生成，重发同一请求时复用。
+下例假设已启用鉴权，客户端将设置页显示的 API Key 保存至环境变量 HEADLESS_API_KEY。关闭鉴权时省略所有 `-H "$auth"`。服务端路径使用容器内的 /media，上传文件使用客户端本地路径。幂等键由客户端为每次新请求生成，重发同一请求时复用。
 
 ```bash
 api=http://127.0.0.1:8080/api/v1
@@ -71,7 +75,7 @@ npm --prefix web run build
 .venv/bin/python -m pytest -q
 ```
 
-本地开发需要 FFmpeg/FFprobe。设置 HEADLESS_CONFIG、HEADLESS_API_KEY、ENGINE_PYTHON 和 ENGINE_SOURCE 后从仓库根目录执行 `.venv/bin/python -m backend.main`。使用本地绝对路径和独立可写的数据、缓存目录。仅允许单个服务进程持有数据库目录的调度锁。不要增加 Uvicorn Worker 数。
+本地开发需要 FFmpeg/FFprobe。设置 HEADLESS_CONFIG、ENGINE_PYTHON 和 ENGINE_SOURCE 后从仓库根目录执行 `.venv/bin/python -m backend.main`。使用本地绝对路径和独立可写的数据、缓存目录。仅允许单个服务进程持有数据库目录的调度锁。不要增加 Uvicorn Worker 数。
 
 上游 [WhisperJAV](https://github.com/meizhong986/WhisperJAV) 固定到 `78748ca0910e7869df3022b193001fc03fd9af37`。镜像中的 /upstream/LICENSE 保留原许可。使用模型和翻译服务时请核对各自许可与服务条款。
 

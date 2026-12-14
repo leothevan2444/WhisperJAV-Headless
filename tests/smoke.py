@@ -12,7 +12,11 @@ def api(path, data=None):
         json.dumps(data).encode() if data else None,
         headers={
             "Content-Type": "application/json",
-            "Authorization": "Bearer " + os.environ["HEADLESS_API_KEY"],
+            **(
+                {"Authorization": "Bearer " + key}
+                if (key := os.getenv("HEADLESS_API_KEY"))
+                else {}
+            ),
         },
     )
     try:

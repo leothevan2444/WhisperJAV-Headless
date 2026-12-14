@@ -1,6 +1,5 @@
 """Run after building web, from the project root."""
 
-import os
 import socket
 import tempfile
 import threading
@@ -10,7 +9,6 @@ import uvicorn
 from playwright.sync_api import sync_playwright
 from test_service import Fake, create_app, settings, wav
 
-os.environ["HEADLESS_API_KEY"] = "browser-test"
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     cfg = settings()
@@ -37,8 +35,44 @@ with tempfile.TemporaryDirectory() as tmp:
             page = browser.new_page()
             page.set_default_timeout(12000)
             page.goto("http://127.0.0.1:" + str(sock.getsockname()[1]))
-            page.get_by_label("服务访问密钥").fill("browser-test")
-            page.get_by_text("连接服务").click()
+            docs = browser.new_page()
+            docs.goto(page.url + "docs")
+            docs.locator(".swagger-ui .opblock").first.wait_for(timeout=12000)
+            assert docs.locator(".swagger-ui .opblock").count() >= 15
+            docs.close()
+
+            def click(name):
+                page.get_by_role("button", name=name, exact=True).click()
+
+            def fill(name):
+                page.get_by_label(name, exact=True).fill("test password")
+
+            def reveal():
+                click("显示")
+                value = page.get_by_label("API Key", exact=True).input_value()
+                click("隐藏")
+                return value
+
+            click("服务设置")
+            click("启用鉴权")
+            fill("新 Web 密码")
+            fill("确认 Web 密码")
+            click("确认启用鉴权")
+            old = reveal()
+            click("退出")
+            fill("Web 访问密码")
+            click("登录")
+            click("服务设置")
+            assert reveal() == old
+            click("重新生成 API Key")
+            fill("当前 Web 密码")
+            click("确认重新生成 API Key")
+            assert reveal() != old
+            click("关闭鉴权")
+            fill("当前 Web 密码")
+            click("确认关闭鉴权")
+            page.get_by_text("启用鉴权", exact=True).wait_for()
+            click("概览")
             page.get_by_text("服务已就绪", exact=False).wait_for()
             page.get_by_text("＋ 提交任务").click()
             page.get_by_label("路径").fill(str(root / "inputs" / "demo.wav"))
