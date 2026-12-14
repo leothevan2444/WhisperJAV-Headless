@@ -1,0 +1,16 @@
+**
+!Dockerfile
+!backend/
+!backend/**
+!docker/
+!docker/**
+!config/
+!config/example.yaml
+!requirements.txt
+!web/
+!web/src/
+!web/src/**
+!web/package*.json
+!web/index.html
+!web/tsconfig.json
+**/__pycache__

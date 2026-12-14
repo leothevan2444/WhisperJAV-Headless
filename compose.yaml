@@ -1,0 +1,33 @@
+services:
+  headless:
+    image: whisperjav-headless:${TARGET:-cpu}
+    build:
+      context: .
+      target: ${TARGET:-cpu}
+    init: true
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    stop_grace_period: 45s
+    tmpfs:
+      - /tmp:size=1g,mode=1777
+    environment:
+      HEADLESS_API_KEY: ${HEADLESS_API_KEY:?set HEADLESS_API_KEY}
+      HEADLESS_CONFIG: /config/server.yaml
+    ports:
+      - "${BIND:-127.0.0.1}:8080:8080"
+    volumes:
+      - headless-data:/data
+      - headless-cache:/cache
+      - ${CONFIG_FILE:-./config/example.yaml}:/config/server.yaml:ro
+      - ${MODEL_DIR:-./models}:/models:ro
+      - ${MEDIA_DIR:-./media}:/media:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+volumes:
+  headless-data:
+  headless-cache:

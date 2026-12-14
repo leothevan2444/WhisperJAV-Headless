@@ -1,0 +1,285 @@
+:root {
+  font:
+    15px/1.6 system-ui,
+    sans-serif;
+  color: #162b3b;
+  background: #f3f6f8;
+  --accent: #086d68;
+  --line: #dce5e8;
+}
+* {
+  box-sizing: border-box;
+}
+header {
+  background: white;
+  border-bottom: 1px solid var(--line);
+}
+nav,
+main {
+  max-width: 1120px;
+  margin: auto;
+  padding: 0 24px;
+}
+nav,
+section,
+.tabs {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+section {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+nav {
+  min-height: 76px;
+}
+b {
+  font-size: 21px;
+  letter-spacing: -1px;
+  margin-right: auto;
+}
+b:before {
+  content: "∿";
+  display: inline-grid;
+  place-items: center;
+  background: var(--accent);
+  width: 32px;
+  height: 32px;
+  color: white;
+  border-radius: 10px;
+  margin-right: 10px;
+}
+b small {
+  display: inline;
+  font-size: 10px;
+  letter-spacing: 1.6px;
+  margin-left: 7px;
+}
+main {
+  padding-block: 28px 64px;
+}
+h1 {
+  font-size: 26px;
+}
+h2 {
+  font-size: 17px;
+  overflow-wrap: anywhere;
+}
+button,
+input,
+select {
+  font: inherit;
+  border: 1px solid var(--line);
+  padding: 9px 15px;
+  border-radius: 9px;
+  color: inherit;
+  background: white;
+  max-width: 100%;
+}
+button {
+  cursor: pointer;
+  font-weight: 550;
+}
+button:hover,
+.chosen {
+  background: #e5f3f1;
+  color: #025a55;
+}
+button:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+nav button,
+.row {
+  border-color: transparent;
+}
+.primary {
+  background: var(--accent);
+  color: white;
+  border: 0;
+  padding: 11px 20px;
+}
+.primary:hover {
+  background: #005753;
+  color: white;
+}
+label {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  font-size: 14px;
+}
+input:not([type="checkbox"]),
+select {
+  width: 100%;
+  min-width: 0;
+}
+input[type="checkbox"] {
+  accent-color: var(--accent);
+}
+.card {
+  padding: 22px 26px;
+  background: white;
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  box-shadow: 0 2px 6px #192a3c04;
+  margin: 16px 0;
+  min-width: 0;
+}
+.login {
+  max-width: 400px;
+  margin: 14vh auto;
+}
+.login button {
+  margin-top: 22px;
+  width: 100%;
+}
+.metrics,
+.grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 16px;
+}
+.grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  margin: 14px 0;
+}
+.metrics .card {
+  margin: 0;
+  color: #536979;
+}
+strong {
+  display: block;
+  font-size: 34px;
+  font-weight: 600;
+  color: #102b39;
+}
+i {
+  display: inline-block;
+  background: #e49836;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  margin-right: 6px;
+}
+.on {
+  background: #18a879;
+}
+p,
+small {
+  color: #5a7180;
+  overflow-wrap: anywhere;
+}
+small {
+  display: block;
+  font-weight: 400;
+}
+.row {
+  display: grid;
+  grid-template-columns: 2fr 1.4fr 1fr 100px;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  border-top: 1px solid #edf2f4;
+  border-radius: 0;
+  padding: 15px 4px;
+  overflow-wrap: anywhere;
+}
+.row span {
+  font-size: 13px;
+}
+.badge {
+  justify-self: end;
+  padding: 4px 12px;
+  border-radius: 16px;
+  background: #e4efff;
+  color: #28568f;
+  font-size: 13px;
+}
+.succeeded {
+  background: #e3f6ec;
+  color: #096848;
+}
+.canceled,
+.queued {
+  color: #495b6d;
+  background: #edf1f4;
+}
+.failed,
+.danger,
+.error {
+  color: #af3737;
+  background: #fff1ef;
+}
+.warn {
+  background: #fff6d9;
+  color: #865400;
+}
+.warn,
+.error {
+  padding: 12px;
+  border-radius: 8px;
+}
+.empty {
+  text-align: center;
+  padding: 42px 0;
+}
+summary {
+  cursor: pointer;
+  font-weight: 550;
+}
+details {
+  border-top: 1px solid var(--line);
+  padding: 16px 0;
+  margin: 16px 0;
+}
+pre {
+  border-radius: 10px;
+  background: #f3f6f8;
+  padding: 14px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.tabs {
+  margin: 14px 0;
+}
+@media (max-width: 720px) {
+  nav,
+  main {
+    padding-inline: 14px;
+  }
+  nav {
+    flex-wrap: wrap;
+    padding-block: 12px;
+    gap: 3px;
+  }
+  nav b {
+    width: 100%;
+  }
+  nav button {
+    padding: 6px 10px;
+  }
+  main {
+    padding-top: 8px;
+  }
+  .card {
+    padding: 16px;
+  }
+  .grid {
+    grid-template-columns: 1fr;
+  }
+  .metrics,
+  .row {
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .row div:nth-child(2) {
+    text-align: right;
+  }
+  .login {
+    margin: 12vh 16px;
+  }
+}

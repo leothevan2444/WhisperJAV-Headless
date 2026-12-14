@@ -1,0 +1,6 @@
+services:
+  headless:
+    gpus: all
+    image: whisperjav-headless:cuda
+    build:
+      target: cuda

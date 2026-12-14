@@ -1,1 +1,78 @@
-# WhisperJAV-Headless
+# WhisperJAV Headless
+
+Linux 单机字幕任务服务。FastAPI、SQLite 持久化队列、中文 Web 管理界面与独立的 WhisperJAV 1.10.3 引擎运行在一个容器内。
+
+**一个任务处理一个输入文件。** 同时提交五个文件且 CPU 并发设为 5，最多启动五个识别进程。单个文件内部的场景切分由 WhisperJAV 执行，不会被分到不同任务进程。每个任务独立启动、加载和释放模型。翻译使用单独的并发配额。
+
+## 快速开始
+
+需要 Linux、Docker Engine 与支持 Compose v2 语法的 Docker Compose。初次构建会从 GitHub、PyPI、PyTorch 及 npm 下载公开依赖，镜像不包含模型和媒体。CPU 构建在 x86-64 上测试。建议为构建和镜像预留至少 25 GiB 磁盘，首个日语模型任务预留 8 GiB 以上可用内存。
+
+1. 准备模型目录，将 `TransWithAI/whisper-ja-1.5B-ct2` 的完整本地快照放在 `models/ja/`，含 config.json、model.bin、tokenizer.json、vocabulary.json 等。只使用受信任的模型文件。已有本地基准缓存时可直接把 MODEL_DIR 指向其 models 目录，无须重复下载。
+2. 复制 `.env.example` 为 `.env`，填入 `openssl rand -hex 32` 生成的 HEADLESS_API_KEY，设置 MODEL_DIR 和 MEDIA_DIR 为宿主机目录。默认进程 UID/GID 为 10001:10001，需要对挂载目录有读取和遍历权限。不要给媒体目录写权限。
+3. 根据需要复制 `config/example.yaml` 为 `config/local.yaml`，在 .env 设置 CONFIG_FILE=./config/local.yaml。修改配置后重建服务容器，已有数据库和产物保留在命名卷。
+
+```bash
+docker compose up -d --build
+docker compose logs -f headless
+curl http://127.0.0.1:8080/readyz
+```
+
+浏览器打开 http://127.0.0.1:8080 ，用服务密钥登录。API 文档在 /docs，OpenAPI 在 /openapi.json。通过 SSH 时可使用 `ssh -L 8080:127.0.0.1:8080 user@server`。监听默认仅限宿主机回环。如需内网访问，修改 BIND 或配置 HTTPS 反向代理。部署时避免在明文公网中传输密钥或文件。
+
+## 提交与查询
+
+下例假设客户端已设置环境变量 HEADLESS_API_KEY。服务端路径使用容器内的 /media，上传文件使用客户端本地路径。幂等键由客户端为每次新请求生成，重发同一请求时复用。
+
+```bash
+api=http://127.0.0.1:8080/api/v1
+auth="Authorization: Bearer $HEADLESS_API_KEY"
+curl -H "$auth" "$api/capabilities"
+curl -H "$auth" -H 'Content-Type: application/json' \
+  -H "Idempotency-Key: $(openssl rand -hex 16)" \
+  -d '{"input":{"type":"path","path":"/media/example.mp4"}}' "$api/tasks"
+
+curl -H "$auth" -F 'file=@example.wav' \
+  -F 'request={"output":{"format":"both"},"priority":1}' "$api/tasks"
+
+id=替换为返回的任务ID
+curl -H "$auth" "$api/tasks/$id"
+curl -H "$auth" "$api/tasks/$id/events"
+curl -H "$auth" "$api/tasks/$id/artifacts"
+artifact=替换为产物ID
+curl -f -H "$auth" "$api/tasks/$id/artifacts/$artifact" -o subtitle.srt
+```
+
+更多说明见 [配置、模型与任务生命周期](docs/operations.md) 和 [测试结果及复现](docs/validation.md)。
+
+## 默认行为
+
+默认使用 Balanced、日语、原文 SRT、CPU INT8、Aggressive、Semantic、Silero v4.0，日语 Balanced 的 VAD 阈值为 0.15。上游长音频模型刷新保持 20 分钟。未引入额外短句恢复或字幕时间轴算法。未启用翻译时不会提交字幕给翻译服务。任务成功表示请求的处理流程完成，不保证对白准确。空字幕与低覆盖会显示提示。
+
+默认 CPU、GPU 与翻译并发上限各为 1，CPU 任务设置 OMP 和 MKL 为 4 线程。请结合内存与长文件的临时磁盘需求调整。服务器文件会复制到任务工作区后交给引擎，不会修改或清理原始路径。数据卷需容纳输入副本、提取音轨和切分结果。大文件上传还需要临时缓冲空间。
+
+## GPU 部署
+
+需要 NVIDIA 显卡、与 CUDA 12.8 对应的驱动、配置好 GPU 运行时的 NVIDIA Container Toolkit 和支持 gpus 的 Compose。将配置 execution.device 改为 cuda 或 auto。执行：
+
+```bash
+docker compose -f compose.yaml -f compose.cuda.yaml up -d --build
+```
+
+CUDA 构建目标使用 PyTorch cu128。当前服务器没有 GPU，尚未验证 CUDA 镜像构建、实际推理或显存上限。显式请求 cuda 在不可用时会被拒绝。首版不调度跨卡任务。
+
+## 开发
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt pytest httpx playwright
+npm --prefix web ci
+npm --prefix web run build
+.venv/bin/python -m pytest -q
+```
+
+本地开发需要 FFmpeg/FFprobe。设置 HEADLESS_CONFIG、HEADLESS_API_KEY、ENGINE_PYTHON 和 ENGINE_SOURCE 后从仓库根目录执行 `.venv/bin/python -m backend.main`。使用本地绝对路径和独立可写的数据、缓存目录。仅允许单个服务进程持有数据库目录的调度锁。不要增加 Uvicorn Worker 数。
+
+上游 [WhisperJAV](https://github.com/meizhong986/WhisperJAV) 固定到 `78748ca0910e7869df3022b193001fc03fd9af37`。镜像中的 /upstream/LICENSE 保留原许可。使用模型和翻译服务时请核对各自许可与服务条款。
+
+本机已有 20 物理核和 94 GiB 内存，可选 `CONFIG_FILE=./config/local-cpu.example.yaml` 使用 5 路 × 4 线程及 2 路翻译。通用配置仍为 1 路。

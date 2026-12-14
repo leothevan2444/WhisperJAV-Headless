@@ -1,0 +1,401 @@
+import asyncio
+import json
+import logging
+import os
+import re
+import shutil
+import signal
+import time
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .engine import Engine, key, provider_ref, usable
+from .files import cues, prepare_source, publish, validate
+from .schema import require
+from .store import FINAL, Store
+
+
+class Failure(Exception):
+    pass
+
+
+worker = str(Path(__file__).with_name("worker.py").resolve())
+
+
+class Runtime:
+    def __init__(self, c, engine=None):
+        self.cfg = c
+        self.root = c.storage.data_dir
+        self.db = Store(self.root / "database")
+        self.engine = engine or Engine(c)
+        self.active = {}
+        self.stopping = False
+        self.last_sweep = 0
+        self.limits = dict(
+            cpu=c.execution.max_cpu_tasks,
+            cuda=c.execution.max_gpu_tasks,
+            translation=c.execution.max_translation_tasks,
+        )
+
+    def folder(self, t):
+        return self.root / "tasks" / t["id"]
+
+    def attempt(self, t):
+        return self.folder(t) / "attempts" / str(t["attempt"])
+
+    def originals(self, t):
+        return self.folder(t) / "original.srt"
+
+    def recover(self):
+        # Only reap private UUID upload directories that have no committed task.
+        known = {row[0] for row in self.db.rows("SELECT id FROM tasks")}
+        for folder in (self.root / "uploads").glob("*"):
+            if re.fullmatch("[a-f0-9]{32}", folder.name) and folder.name not in known:
+                shutil.rmtree(folder, ignore_errors=True)
+        for t in self.db.pending():
+            if t["status"] == "queued":
+                continue
+            for src in (self.attempt(t) / "temp").glob("source.*"):
+                src.unlink(missing_ok=True)
+            if t["status"] == "canceling":
+                self.db.set(t, "canceled", "canceled")
+            else:
+                self.db.set(t, "failed", "interrupted", error="service_interrupted")
+
+    def schedule(self):
+        used = Counter(slot for _, slot, _ in self.active.values())
+        for t in self.db.pending():
+            id = t["id"]
+            if id in self.active:
+                continue
+            tr = t["stage"] == "waiting_translation"
+            if t["status"] != "queued" and not tr:
+                continue
+            slot = "translation" if tr else t["effective"]["device"]
+            if used[slot] >= self.limits[slot]:
+                continue
+            if not self.db.claim(
+                t,
+                *(["translating", "translating"] if tr else ["preparing", "preparing"]),
+            ):
+                continue
+            used[slot] += 1
+            job = asyncio.create_task(self.run(t, tr))
+            self.active[id] = (job, slot, t)
+            job.add_done_callback(lambda _, i=id: self.active.pop(i, None))
+
+    async def loop(self):
+        while True:
+            try:
+                self.schedule()
+                if time.monotonic() - self.last_sweep >= 60 or not self.last_sweep:
+                    self.sweep()
+                    self.last_sweep = time.monotonic()
+            except Exception:
+                logging.exception("scheduler error")
+            await asyncio.sleep(0.25)
+
+    async def stop(self):
+        self.stopping = True
+        jobs = [j for j, _, _ in self.active.values()]
+        for j in jobs:
+            j.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
+        self.db.close()
+
+    def cancel(self, id):
+        t = self.db.get(id)
+        if t["status"] in ("canceling", "canceled"):
+            return t
+        require(
+            t["status"] not in FINAL and t["status"] != "finalizing",
+            "已结束或正在提交产物",
+            409,
+        )
+        if id in self.active and t["stage"] != "waiting_translation":
+            job, _, t = self.active[id]
+            self.db.set(t, "canceling", "canceling")
+            job.cancel()
+
+            def confirm(_):
+                if self.db.get(id)["status"] == "canceling":
+                    self.db.set(t, "canceled", "canceled")
+
+            job.add_done_callback(confirm)
+        else:
+            self.db.set(t, "canceled", "canceled")
+        return t
+
+    def retry(self, id):
+        t = self.db.get(id)
+        require(
+            t["status"] == "failed" and id not in self.active,
+            "只能重试已失败的任务",
+            409,
+        )
+        tr = (
+            t["request"]["translation"]["enabled"]
+            and self.originals(t).is_file()
+            and any(a["role"] == "original" for a in t["artifacts"])
+        )
+        require(tr or Path(t["source"]["path"]).is_file(), "输入已清理", 409)
+        t["attempt"] += 1
+        t["artifacts"] = [a for a in t["artifacts"] if tr and a["role"] == "original"]
+        t["warnings"] = [w for w in t["warnings"] if tr and w in ("suspect", "empty")]
+        self.db.set(t, "queued", "waiting_translation" if tr else "queued")
+        return t
+
+    def remove(self, t):
+        require(
+            t["status"] in FINAL and t["id"] not in self.active, "任务尚未结束", 409
+        )
+        for folder in [self.folder(t), self.root / "uploads" / t["id"]]:
+            if folder.exists():
+                shutil.rmtree(folder)
+        self.db.delete(t["id"])
+
+    def sweep(self):
+        r = self.cfg.retention
+        for row in self.db.rows("SELECT body FROM tasks WHERE ended_at IS NOT NULL"):
+            t = json.loads(row[0])
+            if t["id"] in self.active:
+                continue
+            age = (
+                datetime.now(timezone.utc) - datetime.fromisoformat(t["ended_at"])
+            ).total_seconds() / 86400
+            if age >= r.history_days:
+                self.remove(t)
+                continue
+            if age >= r.uploads_days:
+                shutil.rmtree(self.root / "uploads" / t["id"], ignore_errors=True)
+            if age >= r.artifacts_days:
+                shutil.rmtree(self.folder(t) / "artifacts", ignore_errors=True)
+                self.originals(t).unlink(missing_ok=True)
+                if t["artifacts"]:
+                    self.db.set(
+                        t, t["status"], t["stage"], artifacts=[], ended_at=t["ended_at"]
+                    )
+            for p in (self.folder(t) / "attempts").glob("*"):
+                if age >= r.logs_days:
+                    (p / "engine.log").unlink(missing_ok=True)
+                if age * 24 >= r.failed_temp_hours:
+                    for name in ("temp", "output", "home"):
+                        shutil.rmtree(p / name, ignore_errors=True)
+
+    async def execute(self, t, args, params=None):
+        path = self.attempt(t)
+        env = self.engine.env()
+        n = str(t["effective"]["threads"])
+        env.update(
+            HOME=str(path / "home"),
+            TMPDIR=str(path / "temp"),
+            OMP_NUM_THREADS=n,
+            MKL_NUM_THREADS=n,
+        )
+        for k in ("HOME", "TMPDIR"):
+            Path(env[k]).mkdir(exist_ok=True)
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            env=env,
+            cwd=path,
+            start_new_session=True,
+            stdin=asyncio.subprocess.PIPE if params else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        incomplete = False
+        try:
+            if params:
+                proc.stdin.write(json.dumps(params).encode())
+                await proc.stdin.drain()
+                proc.stdin.close()
+            with (path / "engine.log").open("a") as f:
+                # Do not persist arbitrary upstream text, subtitle fragments or secrets.
+                tail = ""
+                while chunk := await proc.stdout.read(4096):
+                    tail = (tail + chunk.decode(errors="replace"))[-8192:]
+                    if "TRANSLATION INCOMPLETE" in tail:
+                        incomplete = True
+                    parts = re.split("[\r\n]", tail)
+                    tail = parts.pop()
+                    for line in parts:
+                        if params or t["status"] != "running":
+                            continue
+                        stage = next(
+                            (
+                                s
+                                for word, s in [
+                                    ("Extracting the audio", "extracting"),
+                                    ("Audio ready", "scene_detection"),
+                                    (
+                                        "Starting auditok scene detection",
+                                        "scene_detection",
+                                    ),
+                                    ("Initializing ASR model", "loading_model"),
+                                    ("Transcribing", "transcribing"),
+                                    ("Post-processing", "postprocessing"),
+                                ]
+                                if word in line
+                            ),
+                            None,
+                        )
+                        match = re.search(r"Transcribing:.*?\]\s*(\d+)/(\d+)", line)
+                        progress = {"percent": None}
+                        if match:
+                            progress.update(
+                                current_scene=int(match[1]), total_scenes=int(match[2])
+                            )
+                        if stage and (
+                            stage != t["stage"] or (match and progress != t["progress"])
+                        ):
+                            self.db.set(t, "running", stage, progress=progress)
+                            print(stage, progress, file=f, flush=True)
+                t["exit_code"] = await proc.wait()
+                print(t["stage"], t["exit_code"], file=f)
+            if proc.returncode:
+                raise Failure("translation_failed" if params else "engine_failed")
+            return incomplete
+        finally:
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(
+                        proc.wait(), self.cfg.execution.cancel_timeout_seconds
+                    )
+                except TimeoutError:
+                    pass
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+
+    async def export(self, t, p, role, partial=False):
+        fmt = t["request"]["output"]["format"]
+        if fmt != "vtt":
+            publish(t, self.folder(t), p, role, partial)
+        if fmt != "srt":
+            v = p.with_suffix(".vtt")
+            await self.execute(t, [self.engine.python, worker, "vtt", str(p), str(v)])
+            if not v.is_file() or not cues(v):
+                raise Failure("conversion_failed")
+            publish(t, self.folder(t), v, role, partial)
+
+    async def translate(self, t):
+        tr = t["request"]["translation"]
+        p = self.cfg.translation.providers.get(tr["provider"])
+        if (
+            not self.cfg.translation.enabled
+            or not p
+            or not usable(p)
+            or provider_ref(p) != t["effective"]["provider_ref"]
+        ):
+            raise Failure("translation_config_changed")
+        src = self.attempt(t) / "temp" / "source.srt"
+        shutil.copyfile(self.originals(t), src)
+        out = self.attempt(t) / "output" / "translated.srt"
+        params = dict(
+            source_lang=t["effective"]["language"],
+            provider=p.type,
+            model=tr["model"],
+            target_lang="chinese",
+            tone=tr["tone"],
+            endpoint=p.endpoint,
+            api_key=key(p),
+        )
+        incomplete = await self.execute(
+            t, [self.engine.python, worker, "translate", str(src), str(out)], params
+        )
+        if not out.is_file() or not cues(out):
+            raise Failure("translation_missing")
+        incomplete = incomplete or len(cues(out)) < len(cues(src))
+        self.db.set(t, "finalizing", "finalizing")
+        if incomplete:
+            t["warnings"].append("translation_incomplete")
+        await self.export(t, out, "translation", incomplete)
+        if incomplete:
+            raise Failure("translation_incomplete")
+
+    async def recognize(self, t):
+        e = t["effective"]
+        engine = self.engine
+        m = self.cfg.models.get(e["model"])
+        if (
+            not m
+            or m.version != e["version"]
+            or provider_ref(m) != e["model_ref"]
+            or not engine.available(e["model"], e["pipeline"])
+            or e["device"] not in engine.devices
+        ):
+            raise Failure("engine_config_changed")
+        work = self.attempt(t)
+        src = work / "temp" / ("source" + Path(t["source"]["path"]).suffix.lower())
+        roots = (
+            self.cfg.storage.allowed_input_roots
+            if t["request"]["input"]["type"] == "path"
+            else [self.root / "uploads"]
+        )
+        await prepare_source(t, src, roots)
+        self.db.set(t, "running", "starting")
+        await self.execute(t, engine.command(t, src, work))
+        self.db.set(t, "finalizing", "validating")
+        p = validate(work / "output", t)
+        if p:
+            await self.export(t, p, "original")
+            shutil.copyfile(p, self.originals(t))
+        if t["request"]["translation"]["enabled"]:
+            if not p:
+                raise Failure("nothing_to_translate")
+            self.db.set(t, "translating", "waiting_translation")
+            return False
+        return True
+
+    async def run(self, t, tr):
+        path = self.attempt(t)
+        try:
+            for k in ("output", "temp"):
+                (path / k).mkdir(parents=True, exist_ok=True)
+            x = self.cfg.execution
+            async with asyncio.timeout(
+                x.translation_timeout_seconds if tr else x.task_timeout_seconds
+            ):
+                if tr:
+                    await self.translate(t)
+                elif not await self.recognize(t):
+                    return
+                self.db.set(t, "succeeded", "completed", progress={"percent": 100})
+        except asyncio.CancelledError:
+            if t["status"] == "canceling":
+                self.db.set(t, "canceled", "canceled")
+            else:
+                self.db.set(t, "failed", "interrupted", error="service_interrupted")
+        except Exception as ex:
+            reason = (
+                "timeout"
+                if isinstance(ex, TimeoutError)
+                else "invalid_output"
+                if isinstance(ex, (KeyError, ValueError))
+                else "worker_error"
+            )
+            if isinstance(ex, Failure) or str(ex) in [
+                "input_changed",
+                "engine_failed",
+                "engine_skipped",
+                "missing_output",
+                "bad_manifest",
+            ]:
+                reason = str(ex)
+            logging.warning(
+                "Task %s %s: %s (%s)", t["id"], t["stage"], reason, type(ex).__name__
+            )
+            self.db.set(t, "failed", t["stage"], error=reason)
+        finally:
+            for src in (path / "temp").glob("source.*"):
+                src.unlink(missing_ok=True)
+            if t["status"] != "failed":
+                for k in ("output", "temp", "home"):
+                    shutil.rmtree(path / k, ignore_errors=True)

@@ -1,0 +1,49 @@
+server:
+  host: 0.0.0.0
+  port: 8080
+  api_key_env: HEADLESS_API_KEY
+storage:
+  data_dir: /data
+  models_dir: /models
+  cache_dir: /cache
+  allowed_input_roots: [/media]
+  max_upload_mb: 2048
+execution:
+  device: cpu
+  max_cpu_tasks: 5
+  max_gpu_tasks: 1
+  max_translation_tasks: 2
+  cpu_threads_per_task: 4
+  cancel_timeout_seconds: 15
+  task_timeout_seconds: 86400
+  translation_timeout_seconds: 3600
+defaults:
+  pipeline: balanced
+  language: japanese
+  sensitivity: aggressive
+  output_format: srt
+  balanced:
+    japanese_model: whisper-ja-1.5B-ct2
+    scene_detection_method: semantic
+    vad_version: "4.0"
+    vad_threshold: 0.15
+    cpu_compute_type: int8
+models:
+  whisper-ja-1.5B-ct2: {path: ja, pipelines: [balanced], languages: [japanese], version: 1527314b14da5bdf0d14e7328649d4fa26840188}
+  small: {path: small, pipelines: [balanced, fast, faster]}
+  large-v2: {path: large-v2, pipelines: [balanced, fast, faster]}
+  large-v3-turbo: {path: turbo, pipelines: [balanced]}
+  openai-small: {path: small.pt, pipelines: [fidelity]}
+  kotoba-v2.2: {path: kotoba, pipelines: [transformers], languages: [japanese]}
+  qwen3-asr-1.7B: {path: qwen, pipelines: [qwen]}
+translation:
+  enabled: false
+  providers: {}
+retention:
+  uploads_days: 7
+  artifacts_days: 30
+  logs_days: 14
+  history_days: 90
+  failed_temp_hours: 24
+logging:
+  level: INFO
