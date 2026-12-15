@@ -15,7 +15,7 @@ RUN npm run build
 FROM base AS api
 WORKDIR /app
 COPY requirements.txt .
-RUN python -m venv /api && /api/bin/pip install --no-cache-dir -r requirements.txt && mkdir -p /data /cache /models /media && chown 10001:10001 /data /cache
+RUN python -m venv /api && /api/bin/pip install --no-cache-dir -r requirements.txt && mkdir -p /data /cache /models && chown 10001:10001 /data /cache
 ENV PYTHONDONTWRITEBYTECODE=1 TMPDIR=/data HOME=/cache HEADLESS_CONFIG=/app/config/example.yaml
 EXPOSE 8080
 USER 10001:10001

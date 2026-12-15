@@ -1,10 +1,16 @@
-# POST /api/v1/tasks 调用指南
+# 转写与翻译 API 调用指南
 
-每次请求提交一个文件。服务先验证请求、模型和音轨，返回 HTTP 202 和任务对象。识别、可选的翻译、字幕生成在后台执行。调用方应保存返回的 `id`，轮询任务并按产物 ID 下载。
+| POST 接口 | 输入 | 返回的 task_type |
+|---|---|---|
+| /api/v1/transcribe | 单个音视频文件，可附带中文翻译 | transcribe |
+| /api/v1/translate | 单个字幕文件 | translate |
+| /api/v1/tasks/{id}/translate | 已结束转写任务的原文字幕 | translate |
+
+三个入口均返回 HTTP 202 和新任务对象。服务按入口指定 task_type，请求中不能填写。/api/v1/tasks 仅供 GET 查询列表。识别、可选的翻译、字幕生成在后台执行。调用方应保存返回的 `id`，轮询任务并按产物 ID 下载。
 
 ## 1. 准备地址与访问凭据
 
-下面命令使用 Bash、curl 和 jq。把 API 改成从调用方可访问的地址。在服务器本机可用 127.0.0.1，其他机器需填写服务器地址。关闭鉴权时不需要密钥。启用鉴权后先将设置页的 API Key 放入客户端环境变量 HEADLESS_API_KEY，所有请求带同一个 Bearer 头。Web 密码用于浏览器登录。
+下面命令使用 Bash、curl 和 jq。把 API 改成从调用方可访问的地址。在服务器本机可用 127.0.0.1，其他机器需填写服务器地址。关闭鉴权时不需要密钥。启用鉴权后先将设置页的 API Key 放入客户端环境变量 HEADLESS_API_KEY，所有请求带同一个 Bearer 头。Web 密码用于浏览器登录。启用鉴权后 API Key 不可读写 /api/v1/admin/settings。
 
 ```bash
 API=http://127.0.0.1:8787/api/v1
@@ -12,53 +18,52 @@ auth=()
 if [[ -n "${HEADLESS_API_KEY:-}" ]]; then
   auth=(-H "Authorization: Bearer $HEADLESS_API_KEY")
 fi
-curl -fsS "${auth[@]}" "$API/settings" | jq '{defaults,storage,execution}'
-curl -fsS "${auth[@]}" "$API/capabilities" | jq '{devices,pipelines,providers}'
+curl -fsS "${auth[@]}" "$API/status" | jq '{limits,active}'
+curl -fsS "${auth[@]}" "$API/capabilities" | jq '{max_upload_mb,devices,pipelines,providers}'
 ```
 
 每次新提交先生成一个幂等键。网络超时后重发相同请求时，继续使用原键。若重新执行了生成键的命令，服务可能创建第二项任务。
 
-## 2. 二选一的输入方式
+## 2. 上传音频或带音轨的视频
 
-### 服务端路径，适用于视频或音频
+请求格式为 multipart/form-data。只接受一个 file 文件和一个可选的 request 文本字段。request 的内容是 JSON 对象，省略时使用服务默认配置。不要添加其他表单字段。此入口不接受字幕。让 curl 自动生成 multipart 边界。
+
+### 示例 A · 使用默认配置上传视频
 
 ```bash
 key=$(openssl rand -hex 16)
-body='{"input":{"type":"path","path":"/media/example.mp4"}}'
 result=$(curl --fail-with-body -sS "${auth[@]}" -H "Idempotency-Key: $key" \
-  -H 'Content-Type: application/json' -d "$body" "$API/tasks")
+  -F 'file=@./example.mp4' "$API/transcribe")
 echo "$result" | jq '{id,status,stage,effective,request}'
 id=$(jq -er '.id' <<<"$result")
 ```
 
-替换示例路径。使用容器内可读的绝对路径，必须在 `storage.allowed_input_roots` 下，默认 /media 对应宿主机挂载的媒体目录。不接受 URL、目录、符号链接或包含 .. 的路径。提交时 ffprobe 必须能读出音轨。服务记录设备号、inode、大小和修改时间，执行准备阶段再复制。排队期间不要替换或移动源文件，即使路径相同也可能触发 input_changed。
-
-可用视频扩展名为 mp4、mkv、avi、mov、webm、ts、m4v、wmv、flv、m2ts、vob、mpg、mpeg。扩展名通过不保证实际媒体容器可解析。
-
-### 客户端上传，仅适用于音频
+### 示例 B · 同时提交音频与自定义选项
 
 ```bash
 key=$(openssl rand -hex 16)
 result=$(curl --fail-with-body -sS "${auth[@]}" -H "Idempotency-Key: $key" \
   -F 'file=@./sample.wav' \
   -F 'request={"priority":10,"client_id":"demo-02","output":{"format":"both"}}' \
-  "$API/tasks")
+  "$API/transcribe")
 id=$(jq -er '.id' <<<"$result")
 ```
 
-`file` 是一个二进制文件，`request` 是可选的 JSON 对象字符串，其余选项与路径模式相同。只传 file 将使用服务默认值。让 curl 自行生成 multipart 边界。省略 input 会自动填入 `{"type":"upload"}`，不可再指定非空路径。不要把其他属性作为独立表单字段发送，也不要用 JSON 传 Base64。支持 wav、mp3、flac、aac、m4a、m4b、ogg、opus、wma。当前配置上限为 2048 MiB，另有 1 MiB 表单开销预算。JSON 请求体上限为 1 MiB。
+- 音频扩展名为 wav、mp3、flac、aac、m4a、m4b、ogg、opus、wma。
+- 视频扩展名为 mp4、mkv、avi、mov、webm、ts、m4v、wmv、flv、m2ts、vob、mpg、mpeg。
+- 文件必须通过 ffprobe 音轨检查。默认上限为 2048 MiB，另有 1 MiB 表单开销预算。可查询 GET /api/v1/capabilities 的 max_upload_mb。视频上传前先核对大小。
+- 一次上传一个文件。原文件保留在客户端，服务端按任务保存上传副本。提交成功后不依赖客户端文件。
 
 ## 3. 传参对结果的影响
 
-这是本机日语 CPU 配置的显式示例，同时请求 SRT、VTT 并关闭引擎签名。与最小示例相比，它固定了引擎选择，后续更改服务默认值时这些显式参数仍优先。
+下方是 request 表单字段的内容。这个例子显式指定本机日语 CPU 配置，同时请求 SRT、VTT 并关闭引擎签名。与最小示例相比，它固定了引擎选择，后续更改服务默认值时这些显式参数仍优先。
 
 ```json
 {
-  "input": {"type": "path", "path": "/media/example.mp4"},
-  "task_type": "transcribe",
   "priority": 10,
   "client_id": "library-42",
   "engine": {
+    "direct_to_english": false,
     "pipeline": "balanced", "language": "japanese", "device": "cpu",
     "model": "whisper-ja-1.5B-ct2", "compute_type": "int8",
     "sensitivity": "aggressive", "scene_detection_method": "semantic",
@@ -71,8 +76,7 @@ id=$(jq -er '.id' <<<"$result")
 
 | 字段 | 省略时和显式设置的行为 |
 |---|---|
-| input | 路径 JSON 必填，上传自动补齐。一次一个文件，无批量数组 |
-| task_type | transcribe 生成源语言字幕。direct-to-english 请求识别引擎直接输出英文，产物仍叫 original，语言为 en，不额外保留源语言字幕。Qwen 仅支持 transcribe。模型本身也需支持英译 |
+| engine.direct_to_english | 仅接受 JSON 布尔值。默认 false 生成源语言字幕。true 请求识别引擎直接输出英文，产物仍叫 original，语言为 en，不额外保留源语言字幕。与同一请求的中文翻译互斥。Qwen 仅支持 false。模型本身也需支持英译 |
 | priority | 整数 -100 到 100，默认 0。数值大的先排，同优先级按排队时间、创建顺序。不会打断已运行任务 |
 | client_id | 最多 128 字符，可用来关联业务记录、搜索任务，允许重复，不承担去重或权限隔离 |
 | engine | 省略时采用服务默认值。显式选项优先，然后是服务注入的默认值，剩余由上游处理。具体结果看 effective 和 effective.options |
@@ -93,7 +97,7 @@ id=$(jq -er '.id' <<<"$result")
 | transformers | kotoba-v2.2 | 使用 hf_ 系列参数 |
 | qwen | qwen3-asr-1.7B 已注册，本机未安装权重 | 使用 qwen_ 系列参数，默认 silero-v4.0 切分 |
 
-- language 可用 japanese、korean、chinese、english。表示源语言。模型还必须支持该语言。balanced 日语优先选配置的 japanese_model，其余组合未指定时选择首个可用且支持该语言的注册模型。传模型逻辑名称，不接受权重目录或下载地址。
+- language 可用 japanese、korean、chinese、english。表示源语言。模型还必须支持该语言。默认流水线与语言组合优先使用管理员选定的默认模型。自动选择时，balanced 日语优先选配置的 japanese_model，其余组合未指定时选择首个可用且支持该语言的注册模型。传模型逻辑名称，不接受权重目录或下载地址。
 - device 可为 cpu、cuda、auto。auto 在可见 CUDA 时优先 CUDA，本机只有 CPU。并发和线程在服务端配置，不能在单次请求中指定。本地实例最多 5 个 CPU 识别任务，每个配置 4 线程，翻译另设 2 个槽位。
 - 前四条流水线可用 sensitivity（aggressive、balanced、conservative）、vad_threshold（0–1）和 speech_pad_ms（0–5000 整数毫秒）。较低阈值倾向接纳更多候选语音，也可能引入噪声。仅 balanced 支持 vad_version 字符串 "4.0"、"3.1"、"6.2"。balanced 日语默认阈值 0.15，切换该流水线下的日语模型仍会继承它。
 - balanced、fast、fidelity 可用 scene_detection_method（semantic、silero、auditok），scene_clustering_threshold（0–2）要求 semantic。balanced、fidelity 支持 model_refresh_audio_minutes（0–1440）。
@@ -123,13 +127,36 @@ curl -fsS "${auth[@]}" "$API/capabilities" | jq '.pipelines.balanced'
 }
 ```
 
-model 省略时选供应商许可列表首项，也可以指定列表内的名称。仅支持目标 chinese。tone 可选 standard（默认）、contextual、pornify。启用后会将原文字幕发送给选定的翻译服务，调用方不能指定 URL 或供应商密钥。原文先发布，随后释放识别槽、等待翻译。both 加中文通常产出 original.srt、original.vtt、translation.srt、translation.vtt 四个独立文件。翻译失败时已完成的原文仍可能可用。译文不全会标记 partial，任务可能处于 failed。
+管理员指定默认翻译服务后可省略 provider。model 省略时，默认服务优先使用其默认模型，其他情况使用该服务许可列表首项。tone 省略时沿用管理员配置。/transcribe 只有明确提交 translation.enabled=true 才会翻译。仅支持目标 chinese。tone 可选 standard（默认）、contextual、pornify。启用后会将原文字幕发送给选定的翻译服务，调用方不能指定 URL 或供应商密钥。原文先发布，随后释放识别槽、等待翻译。both 加中文通常产出 original.srt、original.vtt、translation.srt、translation.vtt 四个独立文件。翻译失败时已完成的原文仍可能可用。译文不全会标记 partial，任务可能处于 failed。
 
-## 4. 重发、查询与下载
+## 4. 独立翻译与追加翻译
 
-- Idempotency-Key 为可选请求头，长度 1–200。服务按校验后的请求对象计算摘要。上传另外纳入文件内容和小写扩展名，路径输入不计算文件内容摘要。同键同请求返回原任务，仍是 202，即使它已经完成或失败。不同参数可能导致 409，包括显式指定某些默认值。删除任务后键释放。
+两种方式都会创建独立任务，只占翻译槽，只发布中文产物。提交前请确认供应商，原文字幕将发送给该服务。可选参数有 priority、client_id、translation（provider、model、target、tone）和 output.format。服务和模型的默认规则同上。无需填写 enabled，不能传入 engine 或 output.signature。
+
+上传字幕使用与音视频相同的表单结构。支持 UTF-8 编码的 .srt 和 .vtt，服务将时间轴和正文整理为内部 SRT，样式和定位信息不保证保留。language 是字幕源语言，支持 japanese、english、korean，省略时使用服务默认语言。默认语言为中文时须显式指定非中文源语言。
+
+```bash
+result=$(curl -fsS "${auth[@]}" -F 'file=@./example.vtt' \
+  -F 'request={"language":"japanese","output":{"format":"both"}}' "$API/translate")
+id=$(jq -er '.id' <<<"$result")
+```
+
+追加翻译时检查来源详情中的 can_translate。已结束的转写任务须保留非中文原文，即使只发布了 VTT 也能使用内部 SRT。源语言自动取自原文，直接英译的结果按英语处理。请求体可省略，也可直接提交 JSON 对象。新任务记录 source_task_id，复制原文后独立运行。删除来源任务不影响副本，重试仍受副本保留期限限制。
+
+```bash
+source_id=替换为转写任务ID
+result=$(curl -fsS "${auth[@]}" -H 'Content-Type: application/json' \
+  -d '{"priority":5,"translation":{"tone":"contextual"}}' "$API/tasks/$source_id/translate")
+id=$(jq -er '.id' <<<"$result")
+```
+
+## 5. 重发、查询与下载
+
+GET /tasks?task_type=translate&status=queued 可组合筛选。GET /status 中 counts 按状态计数，by_type 按任务类型计数，waiting、active、limits 分别表示各类槽位的等待数、占用数和上限，缺省计数为零。转写附带中文翻译只算一项转写任务，等待翻译时 status 为 queued、stage 为 waiting_translation。
+
+- Idempotency-Key 为可选请求头，长度 1–200。服务按校验后的请求对象计算摘要。摘要区分提交入口。上传时还包含文件内容和小写扩展名，追加翻译时包含来源任务 ID。同键同请求返回原任务，仍是 202，即使它已经完成或失败。不同参数可能导致 409，包括显式指定某些默认值。删除任务后键释放。
 - 未传键时重复提交会创建新任务。不要用同一键给多个文件提交。失败后想再跑一次，应调用 retry 或使用新键提交修改后的请求。
-- 客户端应检查 HTTP 状态码。400 可能是表单结构错误，401 为鉴权失败，403 可能是浏览器跨站写入，409 为冲突，413 为超限，422 为参数、媒体或能力不满足，503 为存储或探测工具异常。错误信息在 detail，可能为字符串或数组。
+- 客户端应检查 HTTP 状态码。400 可能是表单结构错误，401 为鉴权失败，403 为无管理权限或跨站写入，409 为冲突，413 为超限，415 表示没有使用 multipart/form-data，422 为参数、媒体或能力不满足，503 为存储或探测工具异常。错误信息在 detail，可能为字符串或数组。
 - 下列示例复用前文的 id。轮询间隔可按需调整。最终检查 error、warnings 和 artifacts。成功也可能因没有有效语音而出现 empty 且无文件。progress.percent 为空表示缺少可信比例。stage_seconds 为当次执行已经结束的阶段累计时间。
 
 ```bash
@@ -148,4 +175,4 @@ while IFS=$'\t' read -r artifact name; do
 done
 ```
 
-只想获取索引时访问 GET /tasks/{id}/artifacts。POST /tasks/{id}/cancel 可取消排队或执行中的任务，整理产物期间不可取消。POST /tasks/{id}/retry 仅用于失败任务，沿用任务 ID 并增加 attempt。详情中 translation_retry 为 true 时仅重试翻译，否则需要输入仍可用。DELETE /tasks/{id} 清除终态任务、上传副本和产物，保留服务端原始媒体。以上相对地址均以 /api/v1 为前缀。
+只想获取索引时访问 GET /tasks/{id}/artifacts。POST /tasks/{id}/cancel 可取消排队或执行中的任务，整理产物期间不可取消。POST /tasks/{id}/retry 仅用于失败任务，沿用任务 ID 并增加 attempt。详情中 translation_retry 为 true 时仅重试翻译，否则需要输入仍可用。DELETE /tasks/{id} 清除终态任务、上传副本和产物。以上相对地址均以 /api/v1 为前缀。

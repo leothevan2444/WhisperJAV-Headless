@@ -6,17 +6,18 @@ import threading
 from pathlib import Path
 
 import uvicorn
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 from test_service import Fake, create_app, settings, wav
 
+import backend.runtime
+
+backend.runtime.worker = str(Path(__file__).with_name("fake.py"))
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     cfg = settings()
     cfg.storage.data_dir = root / "data"
     cfg.storage.models_dir = root / "models"
-    cfg.storage.allowed_input_roots = [root / "inputs"]
-    (root / "inputs").mkdir()
-    (root / "inputs" / "demo.wav").write_bytes(wav())
+    (root / "demo.wav").write_bytes(wav())
     (root / "models" / "ja").mkdir(parents=True)
     for f in ["model.bin", "config.json", "tokenizer.json"]:
         (root / "models" / "ja" / f).touch()
@@ -66,6 +67,30 @@ with tempfile.TemporaryDirectory() as tmp:
             click("登录")
             click("服务设置")
             assert reveal() == old
+            click("服务配置")
+            page.get_by_label("CPU 最大并发", exact=True).fill("3")
+            click("转写默认值")
+            page.get_by_label("默认字幕格式").select_option("both")
+            click("中文翻译")
+            page.get_by_label("新服务名称").fill("local")
+            click("添加服务")
+            page.get_by_label("服务地址").fill("http://localhost:9999/v1")
+            page.get_by_label("许可模型（逗号分隔）").fill("sample, other")
+            page.get_by_label("供应商密钥").fill("hidden")
+            page.get_by_label("启用此服务").check()
+            page.get_by_label("默认翻译服务").select_option("local")
+            page.get_by_label("允许任务使用中文翻译").check()
+            click("保存配置")
+            page.get_by_text("配置已保存并生效").wait_for()
+            page.reload()
+            page.get_by_text("CPU 0/3").wait_for()
+            click("服务设置")
+            click("服务配置")
+            assert page.get_by_label("CPU 最大并发", exact=True).input_value() == "3"
+            click("中文翻译")
+            assert page.get_by_label("供应商密钥").input_value() == ""
+            assert page.get_by_label("默认翻译服务").input_value() == "local"
+            click("访问控制")
             click("重新生成 API Key")
             fill("当前 Web 密码")
             click("确认重新生成 API Key")
@@ -78,12 +103,32 @@ with tempfile.TemporaryDirectory() as tmp:
             page.keyboard.press("Escape")
             page.get_by_text("服务已就绪", exact=False).wait_for()
             page.locator("nav").get_by_text("提交任务").click()
-            page.get_by_label("路径").fill(str(root / "inputs" / "demo.wav"))
+            assert page.get_by_label("字幕格式").input_value() == "both"
+            page.get_by_label("音频或视频").set_input_files(str(root / "demo.wav"))
             page.get_by_text("加入队列").click()
             page.locator(".badge.succeeded").wait_for()
             with page.expect_download() as info:
                 page.get_by_text("original.srt", exact=False).click()
             assert "hello" in info.value.path().read_text()
+            click("追加翻译")
+            click("加入队列")
+            page.get_by_text("translation.srt", exact=False).wait_for()
+            page.locator("nav").get_by_text("提交任务").click()
+            click("字幕翻译")
+            page.get_by_label("字幕文件", exact=True).set_input_files(
+                {
+                    "name": "notes.vtt",
+                    "mimeType": "text/vtt",
+                    "buffer": b"WEBVTT\n\n00:01.000 --> 00:02.000\nHello\n",
+                }
+            )
+            click("加入队列")
+            page.locator("tbody tr[aria-selected=true] .badge.succeeded").wait_for()
+            page.locator("aside button").filter(has_text="翻译任务").click()
+            expect(page.locator("tbody tr")).to_have_count(2)
+            page.locator("aside button").filter(has_text="转写任务").click()
+            expect(page.locator("tbody tr")).to_have_count(1)
+            page.locator("tbody tr").first.click()
             page.set_viewport_size({"width": 375, "height": 800})
             assert page.locator("aside button").evaluate_all(
                 "items=>items.every(el=>el.scrollWidth<=el.clientWidth)"
@@ -93,6 +138,13 @@ with tempfile.TemporaryDirectory() as tmp:
             click("展开")
             for title in ["服务设置", "提交任务"]:
                 click(title)
+                if title == "服务设置":
+                    click("服务配置")
+                    for group in ["调度与存储", "转写默认值", "中文翻译"]:
+                        click(group)
+                        assert page.locator("dialog .content").evaluate(
+                            "el=>el.scrollWidth<=el.clientWidth"
+                        )
                 assert page.evaluate(
                     "document.documentElement.scrollWidth <= innerWidth"
                 )

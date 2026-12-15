@@ -1,4 +1,6 @@
 import io
+import json
+import subprocess
 import sys
 import time
 import wave
@@ -58,9 +60,6 @@ def env(tmp_path, monkeypatch):
     s.data_dir = tmp_path / "data"
     s.cache_dir = tmp_path / "cache"
     s.models_dir = tmp_path / "models"
-    root = tmp_path / "input"
-    root.mkdir()
-    s.allowed_input_roots = [root]
     s.max_upload_mb = 1
     for m in c.models.values():
         p = s.models_dir / m.path
@@ -73,7 +72,6 @@ def env(tmp_path, monkeypatch):
     (s.models_dir / "fire").mkdir()
     for file in ["cmvn.ark", "model.pth.tar"]:
         (s.models_dir / "fire" / file).touch()
-    (root / "file.wav").write_bytes(wav())
     c.translation.enabled = True
     c.translation.providers["demo"] = Provider(
         type="custom",
@@ -82,15 +80,16 @@ def env(tmp_path, monkeypatch):
         key_env="PROVIDER_SECRET",
         enabled=True,
     )
-    return c, Fake(c), dict(input=dict(type="path", path=str(root / "file.wav")))
+    return c, Fake(c)
 
 
 url = API + "/tasks"
+create = API + "/transcribe"
 
 
 @pytest.fixture
 def client(env):
-    c, e, q = env
+    c, e = env
     with TestClient(create_app(c, e)) as h:
         yield h
 
@@ -104,15 +103,23 @@ def wait(h, t, states=("succeeded", "failed", "canceled")):
     raise AssertionError(d)
 
 
-def submit(h, q):
-    r = h.post(url, json=q)
+def upload(h, options, **kwargs):
+    return h.post(
+        create,
+        files={"file": ("file.wav", wav())},
+        data={"request": json.dumps(options)},
+        **kwargs,
+    )
+
+
+def submit(h, q=None):
+    r = upload(h, q or {})
     assert r.status_code == 202, r.text
     return r.json()
 
 
-def test_path(client, env):
-    c, e, q = env
-    t = wait(client, submit(client, q))
+def test_audio(client, env):
+    t = wait(client, submit(client))
     assert (
         t["status"] == "succeeded"
         and t["effective"]["options"]["vad_threshold"] == 0.15
@@ -123,23 +130,85 @@ def test_path(client, env):
     assert client.get(link + "/artifacts/nonexistent").status_code == 404
     assert len(client.get(link + "/events").json()) >= 4
     assert client.delete(link).status_code == 200
-    assert Path(q["input"]["path"]).read_bytes() == wav()
+    assert not (env[0].storage.data_dir / "uploads" / t["id"]).exists()
 
 
-def test_validation(client, env):
-    c, e, q = env
-    root = c.storage.allowed_input_roots[0]
-    (root / "link.wav").symlink_to(root / "file.wav")
-    for file in [
-        "/etc/passwd.wav",
-        str(root / "link.wav"),
-        str(root / "../file.wav"),
-        "foo.wav",
-    ]:
-        assert (
-            client.post(url, json=dict(input=dict(type="path", path=file))).status_code
-            == 422
-        )
+def test_video(client, tmp_path):
+    video = tmp_path / "demo.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=size=64x64:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=d=1",
+            "-c:v",
+            "mpeg4",
+            "-c:a",
+            "aac",
+            str(video),
+        ],
+        check=True,
+    )
+    result = client.post(create, files={"file": ("demo.MP4", video.read_bytes())})
+    assert result.status_code == 202
+    t = wait(client, result.json())
+    assert t["status"] == "succeeded" and t["input_name"] == "demo.MP4"
+    assert t["input_available"]
+    silent = tmp_path / "silent.mp4"
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-i",
+            str(video),
+            "-an",
+            "-c",
+            "copy",
+            str(silent),
+        ],
+        check=True,
+    )
+    assert (
+        client.post(
+            create, files={"file": ("silent.mp4", silent.read_bytes())}
+        ).status_code
+        == 422
+    )
+
+
+def test_upload_only(client):
+    assert upload(client, {"unsupported": True}).status_code == 422
+    assert (
+        client.post(
+            create, files={"file": ("file.wav", wav())}, data={"extra": "value"}
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            create, files={"file": ("file.wav", wav())}, data={"request": "invalid"}
+        ).status_code
+        == 422
+    )
+    assert client.post(create, files={"file": ("test.srt", wav())}).status_code == 422
+    assert (
+        client.post(
+            create, files=[("file", ("a.wav", wav())), ("file", ("b.wav", wav()))]
+        ).status_code
+        == 400
+    )
+    assert client.get(url).json()["total"] == 0
+
+
+def test_validation(client):
     for opts in [
         dict(device="cuda"),
         dict(model="/foo"),
@@ -148,53 +217,54 @@ def test_validation(client, env):
         dict(hf_temperature=0.5),
         dict(output_dir="x"),
     ]:
-        assert client.post(url, json=dict(q, engine=opts)).status_code == 422
+        assert upload(client, dict(engine=opts)).status_code == 422
     assert (
-        client.post(
-            url, json=dict(q, translation={"enabled": True, "provider": "unknown"})
+        upload(
+            client, dict(translation={"enabled": True, "provider": "unknown"})
         ).status_code
         == 422
     )
     assert client.get(url).status_code == 200
-    assert "hidden" not in client.get(API + "/settings").text
+    assert "hidden" not in client.get(API + "/admin/settings").text
     spec = client.get("/openapi.json").json()
-    post = spec["paths"][url]["post"]
+    post = spec["paths"][create]["post"]
     assert "/docs/tasks" in post["description"]
     assert "Idempotency-Key" in client.get("/docs/tasks").text
-    for example in post["requestBody"]["content"]["application/json"][
-        "examples"
-    ].values():
-        Submit.model_validate(example["value"])
+    content = post["requestBody"]["content"]
+    assert list(content) == ["multipart/form-data"]
+    Submit.model_validate_json(
+        content["multipart/form-data"]["schema"]["properties"]["request"]["example"]
+    )
+    assert client.get(API + "/admin/settings").json()["storage"]["max_upload_mb"] == 1
     assert client.get("/readyz").status_code == 200
-    assert client.post(url, files={"file": ("bad.wav", b"evil")}).status_code == 422
+    assert client.post(create, files={"file": ("bad.wav", b"evil")}).status_code == 422
     assert (
-        client.post(url, files={"file": ("bad.wav", bytes(1100000))}).status_code == 413
+        client.post(create, files={"file": ("bad.wav", bytes(1100000))}).status_code
+        == 413
     )
 
 
 def test_upload(client, env):
     kw = dict(files={"file": ("file.wav", wav())}, headers={"Idempotency-Key": "one"})
-    t = client.post(url, **kw).json()
-    assert client.post(url, **kw).json()["id"] == t["id"]
-    assert client.post(url, json=env[2], headers=kw["headers"]).status_code == 409
+    t = client.post(create, **kw).json()
+    assert client.post(create, **kw).json()["id"] == t["id"]
+    assert upload(client, {"priority": 1}, headers=kw["headers"]).status_code == 409
     assert wait(client, t)["status"] == "succeeded"
     assert len(list((env[0].storage.data_dir / "uploads").iterdir())) == 1
 
 
-def test_cancel(client, env):
-    q = env[2]
-    a = submit(client, dict(q, client_id="slow"))
+def test_cancel(client):
+    a = submit(client, dict(client_id="slow"))
     wait(client, a, ["running"])
-    b = submit(client, q)
+    b = submit(client)
     assert client.get(url + "/" + b["id"]).json()["status"] == "queued"
     for t in [b, a]:
         assert client.post(url + "/" + t["id"] + "/cancel").status_code == 200
         assert wait(client, t)["status"] == "canceled"
 
 
-def test_translation(client, env):
+def test_translation(client):
     q = dict(
-        env[2],
         translation={"enabled": True, "provider": "demo"},
         output={"format": "both"},
     )
@@ -216,8 +286,8 @@ def test_translation(client, env):
         ("fail", "failed"),
     ],
 )
-def test_engine_outcomes(client, env, name, state):
-    t = wait(client, submit(client, dict(env[2], client_id=name)))
+def test_engine_outcomes(client, name, state):
+    t = wait(client, submit(client, dict(client_id=name)))
     assert t["status"] == state
     if name == "empty":
         assert not t["artifacts"]
@@ -226,11 +296,11 @@ def test_engine_outcomes(client, env, name, state):
 
 
 def test_recovery(env):
-    c, e, q = env
+    c, e = env
     db = Store(c.storage.data_dir / "database")
     for i in range(3):
-        req = Submit(**q, priority=i)
-        t = db.create(str(i), req, e.prepare(req), dict(name="x"), None, "")
+        req = Submit(priority=i)
+        t = db.create(str(i), req, e.prepare(req), "demo.wav", None, "")
     db.set(t, "running", "transcribing")
     db.close()
     rt = Runtime(c, e)
@@ -241,9 +311,9 @@ def test_recovery(env):
 
 
 def test_commands(env):
-    c, e, q = env
+    c, e = env
     for m in MODES:
-        req = Submit(**q, engine={"pipeline": m})
+        req = Submit(engine={"pipeline": m})
         args = Engine.command(
             e,
             dict(request=req.model_dump(), effective=e.prepare(req)),
@@ -257,14 +327,14 @@ def test_commands(env):
 
 
 def test_parallel_and_expiry(client, env):
-    c, e, q = env
+    c, e = env
     rt = client.app.state.runtime
     rt.limits["cpu"] = 2
-    a, b = [submit(client, dict(q, client_id="slow")) for _ in range(2)]
+    a, b = [submit(client, dict(client_id="slow")) for _ in range(2)]
     for t in [a, b]:
         wait(client, t, ["running"])
     assert client.get(API + "/status").json()["active"]["cpu"] == 2
-    pending = submit(client, q)
+    pending = submit(client)
     assert client.get(url + "/" + pending["id"]).json()["status"] == "queued"
     client.post(url + "/" + a["id"] + "/cancel")
     assert wait(client, pending)["status"] == "succeeded"
@@ -282,20 +352,19 @@ def test_parallel_and_expiry(client, env):
     )
     rt.sweep()
     assert not rt.db.get(t["id"])["artifacts"]
-    assert Path(q["input"]["path"]).is_file()
+    assert not rt.input_available(t)
 
 
 def test_config_and_timeout(client, env):
-    c, e, q = env
+    c, e = env
     c.execution.task_timeout_seconds = 1
-    t = wait(client, submit(client, dict(q, client_id="slow")))
+    t = wait(client, submit(client, dict(client_id="slow")))
     assert t["error"] == "timeout"
     assert client.post(url + "/" + t["id"] + "/cancel").status_code == 409
     assert (
-        client.post(
-            url,
-            json={
-                **q,
+        upload(
+            client,
+            {
                 "engine": {
                     "pipeline": "qwen",
                     "qwen_segmenter": "none",
@@ -306,10 +375,9 @@ def test_config_and_timeout(client, env):
         == 422
     )
     assert (
-        client.post(
-            url,
-            json={
-                **q,
+        upload(
+            client,
+            {
                 "engine": {
                     "scene_detection_method": "auditok",
                     "scene_clustering_threshold": 0.4,
@@ -319,10 +387,9 @@ def test_config_and_timeout(client, env):
         == 422
     )
     assert (
-        client.post(
-            url,
-            json={
-                **q,
+        upload(
+            client,
+            {
                 "translation": {"enabled": True, "provider": "demo", "model": "denied"},
             },
         ).status_code
@@ -331,7 +398,7 @@ def test_config_and_timeout(client, env):
 
 
 def test_access_flow(env):
-    cfg, engine, _ = env
+    cfg, engine = env
     auth = API + "/auth/"
     pw = {"password": "test password"}
 
@@ -368,7 +435,7 @@ def test_access_flow(env):
     with TestClient(create_app(cfg, engine)) as c:
         assert c.get(url, headers={"cookie": "wj_session=" + cookie}).status_code == 401
         assert c.get(url, headers=bearer(new)).status_code == 200
-        assert c.post(auth + "reveal", headers=bearer(new)).status_code == 401
+        assert c.post(auth + "reveal", headers=bearer(new)).status_code == 403
         assert c.post(auth + "login", json=pw).status_code == 403
         pw["password"] = "changed"
         assert c.post(auth + "login", json=pw).status_code == 200
@@ -382,11 +449,11 @@ def test_access_flow(env):
         assert c.get(url, headers=bearer(new)).status_code == 401
 
 
-def test_search_and_sort(client, env):
+def test_search_and_sort(client):
     for priority in [2, 7, 3]:
         assert (
-            client.post(
-                url, json=dict(env[2], client_id=f"job_{priority}", priority=priority)
+            upload(
+                client, dict(client_id=f"job_{priority}", priority=priority)
             ).status_code
             == 202
         )
@@ -401,3 +468,317 @@ def test_search_and_sort(client, env):
         == 2
     )
     assert client.get(url + "?sort=unknown").status_code == 422
+
+
+admin = API + "/admin/settings"
+auth = API + "/auth/"
+
+
+def test_admin_permissions(client):
+    initial = client.get(admin).json()
+    assert client.put(admin, json=initial).status_code == 200
+    assert (
+        client.post(auth + "enable", json={"password": "admin-password"}).status_code
+        == 200
+    )
+    token = client.post(auth + "reveal").json()["api_key"]
+    headers = {"Authorization": "Bearer " + token}
+    config = client.get(admin).json()
+    assert client.get(admin, headers=headers).status_code == 403
+    assert client.put(admin, json=config, headers=headers).status_code == 403
+    assert client.post(auth + "reveal", headers=headers).status_code == 403
+    assert client.put(admin, json=config).status_code == 200
+    client.post(auth + "logout")
+    assert client.get(admin).status_code == 401
+    assert client.put(admin, json=config).status_code == 401
+    assert client.get(admin, headers=headers).status_code == 403
+    assert client.put(admin, json=config, headers=headers).status_code == 403
+    assert client.get(API + "/capabilities", headers=headers).status_code == 200
+    assert upload(client, {}, headers=headers).status_code == 202
+    assert client.get(API + "/settings", headers=headers).status_code == 404
+
+
+def test_saved_settings(env):
+    cfg, engine = env
+    clean = cfg.model_copy(deep=True)
+    with TestClient(create_app(cfg, engine)) as c:
+        form = c.get(admin).json()
+        assert form["translation"]["providers"]["demo"]["has_key"]
+        assert "key_env" not in form["translation"]["providers"]["demo"]
+        form["execution"].update(
+            max_cpu_tasks=3, cpu_threads_per_task=2, max_translation_tasks=4
+        )
+        form["storage"]["max_upload_mb"] = 2
+        form["defaults"].update(model="small", output_format="both")
+        form["defaults"]["balanced"]["vad_threshold"] = 0.3
+        form["retention"]["history_days"] = 120
+        tr = form["translation"]
+        tr["providers"]["cloud"] = dict(
+            type="gpt",
+            enabled=True,
+            models=["first", "second"],
+            api_key="new-private-value",
+        )
+        tr.update(default_provider="cloud", default_model="second", tone="contextual")
+        response = c.put(admin, json=form)
+        assert response.status_code == 200, response.text
+        assert c.put(admin, json=form).status_code == 409
+        assert "new-private-value" not in response.text
+        assert "hidden" not in response.text
+        assert "new-private-value" not in c.get(API + "/capabilities").text
+        assert c.get(API + "/status").json()["limits"] == dict(
+            cpu=3, cuda=1, translation=4
+        )
+        assert c.get(API + "/capabilities").json()["max_upload_mb"] == 2
+        t = submit(c)
+        assert t["effective"]["model"] == "small" and t["effective"]["threads"] == 2
+        assert t["effective"]["options"]["vad_threshold"] == 0.3
+        assert t["request"]["output"]["format"] == "both"
+        assert not t["request"]["translation"]["enabled"]
+        q = Submit(translation={"enabled": True})
+        engine.prepare(q)
+        assert (q.translation.provider, q.translation.model, q.translation.tone) == (
+            "cloud",
+            "second",
+            "contextual",
+        )
+        assert wait(c, t)["status"] == "succeeded"
+    from backend.engine import key
+
+    with TestClient(create_app(clean, Fake(clean))) as c:
+        assert c.get(admin).json() == response.json()
+        assert c.get(API + "/status").json()["limits"]["cpu"] == 3
+        assert key(clean.translation.providers["cloud"]) == "new-private-value"
+        assert key(clean.translation.providers["demo"]) == "hidden"
+        private = clean.storage.data_dir / "database" / "settings.json"
+        assert private.stat().st_mode & 0o077 == 0
+        assert "hidden" not in private.read_text()
+        f = c.get(admin).json()
+        f["translation"]["providers"]["demo"]["endpoint"] = "http://localhost:2222"
+        assert c.put(admin, json=f).status_code == 200
+        assert not key(clean.translation.providers["demo"])
+        assert key(clean.translation.providers["cloud"]) == "new-private-value"
+
+
+def test_settings_validation(client):
+    original = client.get(admin).json()
+    for group, field, value in [
+        ("execution", "max_cpu_tasks", 0),
+        ("execution", "device", "cuda"),
+        ("defaults", "pipeline", "unknown"),
+        ("defaults", "model", "unknown"),
+        ("defaults", "balanced", {"vad_threshold": 2}),
+        ("storage", "data_dir", "/tmp"),
+        ("translation", "default_provider", "unknown"),
+        (
+            "translation",
+            "providers",
+            {
+                "x": {
+                    "type": "gpt",
+                    "models": ["gpt"],
+                    "key_env": "SECRET",
+                    "enabled": True,
+                }
+            },
+        ),
+        (
+            "translation",
+            "providers",
+            {
+                "x": {
+                    "type": "custom",
+                    "models": ["a"],
+                    "endpoint": "file:///tmp",
+                    "enabled": True,
+                }
+            },
+        ),
+    ]:
+        form = client.get(admin).json()
+        form[group][field] = value
+        assert client.put(admin, json=form).status_code == 422
+        assert client.get(admin).json() == original
+
+
+def test_live_concurrency(client):
+    first = submit(client, {"client_id": "slow"})
+    wait(client, first, ["running"])
+    second = submit(client, {"client_id": "slow"})
+    before = client.get(admin).json()
+    before["execution"].update(max_cpu_tasks=2, cpu_threads_per_task=1)
+    saved = client.put(admin, json=before).json()
+    running = wait(client, second, ["running"])
+    assert running["effective"]["threads"] == 4
+    saved["execution"]["max_cpu_tasks"] = 1
+    assert client.put(admin, json=saved).status_code == 200
+    last = submit(client)
+    assert last["effective"]["threads"] == 1
+    assert client.get(API + "/status").json()["active"]["cpu"] == 2
+    client.post(url + "/" + first["id"] + "/cancel")
+    wait(client, first)
+    time.sleep(0.4)
+    assert client.get(url + "/" + last["id"]).json()["status"] == "queued"
+    client.post(url + "/" + second["id"] + "/cancel")
+    assert wait(client, last)["status"] == "succeeded"
+
+
+def test_failed_save(client, monkeypatch):
+    state = client.get(admin).json()
+    saved = client.put(admin, json=state).json()
+
+    def unavailable(*args):
+        raise OSError("no space")
+
+    monkeypatch.setattr("backend.admin.os.replace", unavailable)
+    state = client.get(admin).json()
+    state["storage"]["max_upload_mb"] = 22
+    assert client.put(admin, json=state).status_code == 503
+    assert client.get(admin).json() == saved
+    path = client.app.state.settings.path
+    assert json.loads(path.read_text())["storage"] == saved["storage"]
+
+
+translate = API + "/translate"
+subtitles = (
+    b"1\n00:00:01,000 --> 00:00:02,000\nOne\n\n2\n00:00:03,000 --> 00:00:04,000\nTwo\n"
+)
+
+
+def translate_file(c, data=subtitles, name="example.srt", options=None, **kwargs):
+    return c.post(
+        translate,
+        files={"file": (name, data)},
+        data={
+            "request": json.dumps(
+                options
+                if options is not None
+                else {"translation": {"provider": "demo"}}
+            )
+        },
+        **kwargs,
+    )
+
+
+def test_direct(client, env):
+    assert client.post(url).status_code == 405
+    spec = client.get("/openapi.json").json()
+    assert "post" not in spec["paths"][url]
+    assert set(client.get(API + "/capabilities").json()["task_types"]) == {
+        "transcribe",
+        "translate",
+    }
+    assert submit(client)["request"]["engine"]["direct_to_english"] is False
+    for bad in ["true", 1, 0, None]:
+        assert upload(client, {"engine": {"direct_to_english": bad}}).status_code == 422
+    for extra in [
+        {"engine": {"pipeline": "qwen", "direct_to_english": True}},
+        {
+            "engine": {"direct_to_english": True},
+            "translation": {"enabled": True, "provider": "demo"},
+        },
+        {"task_type": "translate"},
+    ]:
+        assert upload(client, extra).status_code == 422
+    t = wait(client, submit(client, {"engine": {"direct_to_english": True}}))
+    assert t["task_type"] == "transcribe" and t["artifacts"][0]["language"] == "en"
+    args = Engine.command(env[1], t, Path("source.wav"), Path("work"))
+    assert (
+        args[args.index("--subs-language") + 1] == "direct-to-english"
+        and "--direct-to-english" not in args
+    )
+
+
+def test_subtitles(client, env):
+    env[0].translation.default_provider = "demo"
+    vtt = b"WEBVTT\n\nNOTE a\ncomment\n\nline1\n00:01.000 --> 00:02.000 align:start\nOne\n\n00:03.000 --> 00:04.000\nTwo\n"
+    result = translate_file(
+        client, vtt, "demo.vtt", {"language": "english", "output": {"format": "both"}}
+    )
+    assert result.status_code == 202, result.text
+    t = result.json()
+    assert t["task_type"] == "translate" and t["source_task_id"] is None
+    assert t["effective"]["language"] == "english"
+    assert client.app.state.runtime.upload(t).read_bytes().strip() == subtitles.strip()
+    t = wait(client, t)
+    assert t["translation_retry"] and t["warnings"] == ["translation_incomplete"]
+    assert client.post(url + "/" + t["id"] + "/retry").status_code == 202
+    t = wait(client, t)
+    assert t["status"] == "succeeded" and t["attempt"] == 2
+    assert [a["name"] for a in t["artifacts"]] == ["translation.srt", "translation.vtt"]
+    assert not t["can_translate"]
+    for data, name in [
+        (b"invalid", "demo.srt"),
+        (vtt, "demo.txt"),
+        (b"\xff", "demo.srt"),
+        (subtitles, "demo.vtt"),
+        (b"", "demo.srt"),
+    ]:
+        assert translate_file(client, data, name).status_code == 422
+    for opts in [
+        {"language": "chinese"},
+        {"translation": {"enabled": True}},
+        {"engine": {}},
+        {"translation": {"provider": "bad"}},
+    ]:
+        assert translate_file(client, options=opts).status_code == 422
+
+
+def test_append(client, env):
+    env[0].translation.default_provider = "demo"
+    src = wait(
+        client,
+        submit(
+            client, {"engine": {"direct_to_english": True}, "output": {"format": "vtt"}}
+        ),
+    )
+    assert src["can_translate"]
+    link = url + "/" + src["id"]
+    h = {"Idempotency-Key": "again"}
+    resp = client.post(link + "/translate", headers=h)
+    assert resp.status_code == 202, resp.text
+    t = resp.json()
+    assert t["source_task_id"] == src["id"] and t["effective"]["language"] == "english"
+    assert (
+        client.post(link + "/translate", headers=h, json={"priority": 1}).status_code
+        == 409
+    )
+    assert client.get(link).json()["status"] == "succeeded"
+    assert client.delete(link).status_code == 200
+    assert client.post(link + "/translate", headers=h).json()["id"] == t["id"]
+    assert client.post(link + "/translate").status_code == 404
+    assert wait(client, t)["translation_retry"]
+    assert client.post(url + "/" + t["id"] + "/retry").status_code == 202
+    assert wait(client, t)["status"] == "succeeded"
+    assert client.post(url + "/" + t["id"] + "/translate").status_code == 409
+
+
+def test_shared_queue(client):
+    rt = client.app.state.runtime
+    rt.limits["translation"] = 0
+    h = {"Idempotency-Key": "subtitles"}
+    t = translate_file(client, headers=h).json()
+    assert translate_file(client, headers=h).json()["id"] == t["id"]
+    assert upload(client, {}, headers=h).status_code == 409
+    combo = submit(client, {"translation": {"enabled": True, "provider": "demo"}})
+    for _ in range(100):
+        info = client.get(url + "/" + combo["id"]).json()
+        if info["stage"] == "waiting_translation":
+            break
+        time.sleep(0.05)
+    assert info["status"] == "queued" and info["started_at"]
+    a = submit(client, {"client_id": "slow"})
+    wait(client, a, ["running"])
+    b = submit(client)
+    report = client.get(API + "/status").json()
+    assert report["by_type"] == {"transcribe": 3, "translate": 1}
+    assert report["waiting"] == {"cpu": 1, "translation": 2}
+    assert report["counts"] == {"running": 1, "queued": 3}
+    assert client.get(url + "?task_type=translate&status=queued").json()["total"] == 1
+    assert client.get(url + "?task_type=transcribe&status=queued").json()["total"] == 2
+    rt.limits["translation"] = 1
+    assert wait(client, t)["status"] == "failed"
+    assert client.get(url + "/" + a["id"]).json()["status"] == "running"
+    assert client.post(url + "/" + b["id"] + "/cancel").status_code == 200
+    client.post(url + "/" + a["id"] + "/cancel")
+    assert wait(client, combo)["started_at"] == info["started_at"]

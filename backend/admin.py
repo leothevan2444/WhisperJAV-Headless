@@ -1,0 +1,255 @@
+"""Editable runtime settings. The process owns the database directory exclusively."""
+
+import json
+import logging
+import os
+import tempfile
+from copy import copy
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
+
+from fastapi import APIRouter, Depends, Request
+from pydantic import Field, PositiveInt, SecretStr
+
+from .auth import require_admin
+from .engine import LANG, MODES, SENS, fields, key, usable, validate_option
+from .schema import (
+    Defaults,
+    Execution,
+    Provider,
+    ProviderType,
+    Retention,
+    Strict,
+    Submit,
+    Tone,
+    TranslationConfig,
+    require,
+)
+
+router = APIRouter(
+    prefix="/api/v1/admin", tags=["服务管理"], dependencies=[Depends(require_admin)]
+)
+
+
+class Upload(Strict):
+    max_upload_mb: PositiveInt
+
+
+class LogLevel(Strict):
+    level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+
+
+class ProviderForm(Strict):
+    type: ProviderType
+    enabled: bool
+    models: list[str] = Field(min_length=1)
+    endpoint: str | None = None
+    has_key: bool = False
+    api_key: SecretStr | None = None
+    clear_key: bool = False
+
+
+class TranslationForm(Strict):
+    enabled: bool
+    providers: dict[str, ProviderForm]
+    default_provider: str | None = None
+    default_model: str | None = None
+    tone: Tone = "standard"
+
+
+class CommonSettings(Strict):
+    revision: int = Field(ge=0)
+    execution: Execution
+    storage: Upload
+    defaults: Defaults
+    retention: Retention
+    logging: LogLevel
+
+
+class ServiceForm(CommonSettings):
+    translation: TranslationForm
+
+
+class SavedSettings(CommonSettings):
+    translation: TranslationConfig
+
+
+def validate_defaults(d, c):
+    require(d.pipeline in MODES and d.language in LANG, "默认流水线或源语言无效")
+    require(
+        d.sensitivity in SENS and d.output_format in ["srt", "vtt", "both"],
+        "灵敏度或输出格式无效",
+    )
+    params = fields("balanced")
+    for name, v in d.balanced.items():
+        if name == "japanese_model":
+            m = c.models.get(v) if isinstance(v, str) else None
+            require(
+                m and "balanced" in m.pipelines and "japanese" in m.languages,
+                "日语模型未注册或不匹配",
+            )
+        elif name == "cpu_compute_type":
+            require(
+                v in ["auto", "int8", "int8_float32", "float32"], "CPU 计算精度无效"
+            )
+        else:
+            validate_option(name, v, params)
+    require(
+        "scene_clustering_threshold" not in d.balanced
+        or d.balanced.get("scene_detection_method", "semantic") == "semantic",
+        "场景聚类阈值需要 semantic",
+    )
+
+
+def provider(name, form, old):
+    require(
+        name.strip() == name
+        and name
+        and len(name) <= 100
+        and name not in ("__proto__", "constructor", "prototype"),
+        "翻译服务名称无效",
+    )
+    require(
+        all(m.strip() == m and m for m in form.models)
+        and len(set(form.models)) == len(form.models),
+        "翻译模型不能为空或重复",
+    )
+    endpoint = form.endpoint or None
+    if form.type in ("custom", "ollama"):
+        try:
+            url = urlsplit(endpoint or "")
+            valid = (
+                url.scheme in ("http", "https")
+                and url.hostname
+                and not (url.username or url.password or url.query or url.fragment)
+            )
+            _ = url.port
+        except ValueError:
+            valid = False
+        require(valid, "请填写有效的 HTTP(S) 翻译地址，不要包含凭据、查询参数或片段")
+    else:
+        require(not endpoint, "云供应商不能指定自定义地址")
+    p = Provider(
+        type=form.type, enabled=form.enabled, models=form.models, endpoint=endpoint
+    )
+    if form.api_key:
+        require(
+            not form.clear_key and form.api_key.get_secret_value().strip(),
+            "请检查密钥和清除选项",
+        )
+        p.api_key = form.api_key
+    elif (
+        old and not form.clear_key and (old.type, old.endpoint) == (p.type, p.endpoint)
+    ):
+        p.key_env = old.key_env
+        p.api_key = old.api_key
+    require(not p.enabled or usable(p), f"翻译服务 {name} 缺少可用凭据或地址")
+    return p
+
+
+class ServiceSettings:
+    def __init__(self, rt):
+        self.rt = rt
+        self.path = rt.root / "database" / "settings.json"
+        self.revision = 0
+        if self.path.exists():
+            saved = SavedSettings.model_validate_json(
+                self.path.read_text(encoding="utf-8")
+            )
+            self.apply(saved)
+
+    def read(self):
+        c = self.rt.cfg
+        tr = c.translation.model_dump(exclude={"providers"})
+        tr["providers"] = {
+            name: p.model_dump(exclude={"key_env", "api_key"})
+            | {"has_key": bool(key(p))}
+            for name, p in c.translation.providers.items()
+        }
+        return c.model_dump(
+            include={"execution", "retention", "defaults", "logging"}
+        ) | dict(
+            revision=self.revision,
+            storage={"max_upload_mb": c.storage.max_upload_mb},
+            translation=tr,
+        )
+
+    def apply(self, form):
+        self.revision = form.revision
+        c = self.rt.cfg
+        c.storage.max_upload_mb = form.storage.max_upload_mb
+        c.defaults = form.defaults
+        c.execution = form.execution
+        c.retention = form.retention
+        c.logging = form.logging.model_dump()
+        c.translation = form.translation
+        self.rt.update_limits()
+        for name in ["", "uvicorn", "uvicorn.error"]:
+            logging.getLogger(name).setLevel(form.logging.level)
+
+    def save(self, form):
+        require(form.revision == self.revision, "配置已被其他窗口更新，请重新加载", 409)
+        c = self.rt.cfg
+        validate_defaults(form.defaults, c)
+        if form.defaults != c.defaults or form.execution.device != c.execution.device:
+            candidate = copy(self.rt.engine)
+            candidate.cfg = c.model_copy(
+                update={"defaults": form.defaults, "execution": form.execution}
+            )
+            candidate.prepare(Submit())
+        t = form.translation
+        providers = {
+            n: provider(n, f, c.translation.providers.get(n))
+            for n, f in t.providers.items()
+        }
+        if t.default_provider:
+            selected = providers.get(t.default_provider)
+            require(selected and usable(selected), "默认翻译服务必须已启用且可用")
+            require(
+                not t.default_model or t.default_model in selected.models,
+                "默认翻译模型未获许可",
+            )
+        else:
+            require(not t.default_model, "请先选择默认翻译服务")
+        tr = TranslationConfig(
+            **t.model_dump(exclude={"providers"}), providers=providers
+        )
+        # Keep environment references private. Do not copy their values into the file.
+        saved = SavedSettings(
+            **form.model_dump(exclude={"translation", "revision"}),
+            revision=self.revision + 1,
+            translation=tr,
+        )
+        data = saved.model_dump()
+        for name, p in providers.items():
+            if p.api_key:
+                data["translation"]["providers"][name]["api_key"] = (
+                    p.api_key.get_secret_value()
+                )
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", dir=self.path.parent, delete=False, encoding="utf-8"
+            ) as f:
+                tmp = f.name
+                json.dump(data, f, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+        except OSError:
+            if tmp:
+                Path(tmp).unlink(missing_ok=True)
+            require(False, "无法写入服务配置，请检查数据目录权限和剩余空间", 503)
+        self.apply(saved)
+        return self.read()
+
+
+@router.get("/settings", summary="读取服务配置，供应商密钥仅返回是否已设置")
+async def read(request: Request):
+    return request.app.state.settings.read()
+
+
+@router.put("/settings", summary="保存并应用服务配置，需提供当前 revision")
+async def save(request: Request, body: ServiceForm):
+    return request.app.state.settings.save(body)

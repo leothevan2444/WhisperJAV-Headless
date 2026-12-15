@@ -21,7 +21,6 @@ services:
       - headless-cache:/cache
       - ${CONFIG_FILE:-./config/example.yaml}:/config/server.yaml:ro
       - ${MODEL_DIR:-./models}:/models:ro
-      - ${MEDIA_DIR:-./media}:/media:ro
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
       interval: 30s

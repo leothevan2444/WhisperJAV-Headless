@@ -1,9 +1,7 @@
 import asyncio
 import json
-import os
 import re
 import shutil
-import stat
 import uuid
 from pathlib import Path
 
@@ -15,73 +13,32 @@ VIDEO = set(
 )
 
 
-def open_source(path, roots):
-    p = Path(path)
-    require(p.is_absolute() and ".." not in p.parts, "需要允许目录中的绝对路径")
-    root = next((r for r in roots if p.is_relative_to(r)), None)
-    require(root is not None and p != root, "路径不在允许范围")
-    fd = os.open(root, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+async def inspect(path):
+    proc = await asyncio.create_subprocess_exec(
+        "ffprobe",
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-format_whitelist",
+        "mov,matroska,avi,mpeg,mpegts,asf,flv,wav,mp3,flac,aac,ogg",
+        "-select_streams",
+        "a",
+        "-show_entries",
+        "stream=index",
+        "-of",
+        "csv=p=0",
+        str(path),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
     try:
-        for name in p.relative_to(root).parts:
-            nxt = os.open(name, os.O_NOFOLLOW | os.O_RDONLY | os.O_NONBLOCK, dir_fd=fd)
-            os.close(fd)
-            fd = nxt
-        s = os.fstat(fd)
-        require(stat.S_ISREG(s.st_mode), "只支持普通文件")
-        f = os.fdopen(fd, "rb")
-        fd = None
-        return f, [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns]
-    finally:
-        if fd is not None:
-            os.close(fd)
-
-
-async def inspect(path, roots):
-    try:
-        f, identity = open_source(path, roots)
-    except (OSError, ValueError):
-        require(False, "无法访问输入文件或路径含符号链接")
-    with f:
-        p = await asyncio.create_subprocess_exec(
-            "ffprobe",
-            "-v",
-            "error",
-            "-protocol_whitelist",
-            "file",
-            "-format_whitelist",
-            "mov,matroska,avi,mpeg,mpegts,asf,flv,wav,mp3,flac,aac,ogg",
-            "-select_streams",
-            "a",
-            "-show_entries",
-            "stream=index",
-            "-of",
-            "csv=p=0",
-            f"/proc/self/fd/{f.fileno()}",
-            pass_fds=(f.fileno(),),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        try:
-            out, _ = await asyncio.wait_for(p.communicate(), 30)
-        except BaseException:
-            if p.returncode is None:
-                p.kill()
-            await p.wait()
-            raise
-        require(p.returncode == 0 and out.strip(), "音轨缺失或容器格式不支持")
-    return identity
-
-
-async def prepare_source(t, dst, roots):
-    f, i = open_source(t["source"]["path"], roots)
-    with f, dst.open("xb") as out:
-        if i != t["source"]["identity"]:
-            raise ValueError("input_changed")
-        while chunk := await asyncio.to_thread(f.read, 1024 * 1024):
-            await asyncio.to_thread(out.write, chunk)
-        s = os.fstat(f.fileno())
-        if [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns] != i:
-            raise ValueError("input_changed")
+        out, _ = await asyncio.wait_for(proc.communicate(), 30)
+    except BaseException:
+        proc.kill()
+        await proc.wait()
+        raise
+    require(proc.returncode == 0 and out.strip(), "音轨缺失或容器格式不支持")
 
 
 def cues(path):
@@ -132,9 +89,7 @@ def publish(t, root, p, role, partial=False):
         "zh"
         if role == "translation"
         else (
-            "en"
-            if t["request"]["task_type"] == "direct-to-english"
-            else t["effective"]["language"]
+            "en" if t["effective"]["direct_to_english"] else t["effective"]["language"]
         )
     )
     a = dict(
@@ -148,3 +103,66 @@ def publish(t, root, p, role, partial=False):
         attempt=t["attempt"],
     )
     t["artifacts"].append(a)
+
+
+def normalize_subtitle(src, dst):
+    """Normalize UTF-8 SRT/WebVTT into the numbered SRT expected by the translator."""
+    vtt = src.suffix == ".vtt"
+    timestamp = r"(?:(\d{2,}):)?([0-5]\d):([0-5]\d)[,.](\d{3})"
+    timing = re.compile(rf"{timestamp}\s+-->\s+{timestamp}(?:[ \t]+.*)?")
+
+    def stamp(parts):
+        h, m, s, ms = parts
+        require(vtt or h is not None, "SRT 时间码缺少小时")
+        return (int(h or 0), int(m), int(s), int(ms))
+
+    def fmt(t):
+        return "%02d:%02d:%02d,%03d" % t
+
+    count = 0
+    with src.open(encoding="utf-8-sig") as f, dst.open("x", encoding="utf-8") as out:
+        if vtt:
+            require(
+                re.fullmatch(r"WEBVTT(?:[ \t].*)?", f.readline().strip()),
+                "缺少 WEBVTT 文件头",
+            )
+            for line in f:
+                if not line.strip():
+                    break
+                require("-->" not in line, "WEBVTT 文件头后需要空行")
+        block = []
+
+        def emit():
+            nonlocal count
+            if not block:
+                return
+            if vtt and block[0].split()[0] in ("NOTE", "STYLE", "REGION"):
+                return
+            i = 0 if "-->" in block[0] else 1
+            require(
+                len(block) > i + 1 and (vtt or i == 0 or block[0].isdigit()),
+                "字幕缺少时间码或正文",
+            )
+            match = timing.fullmatch(block[i])
+            require(match, "字幕时间码无效")
+            start, end = stamp(match.groups()[:4]), stamp(match.groups()[4:])
+            require(
+                start < end and not any("-->" in line for line in block[i + 1 :]),
+                "字幕时间范围或分段无效",
+            )
+            count += 1
+            out.write(
+                f"{count}\n{fmt(start)} --> {fmt(end)}\n"
+                + "\n".join(block[i + 1 :])
+                + "\n\n"
+            )
+
+        for line in f:
+            require("\x00" not in line, "字幕必须使用 UTF-8 编码")
+            if line.strip():
+                block.append(line.strip())
+            else:
+                emit()
+                block.clear()
+        emit()
+    require(count, "字幕没有有效内容")

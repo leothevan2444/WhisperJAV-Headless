@@ -20,6 +20,16 @@ TTL = 12 * 3600
 router = APIRouter(prefix=PREFIX, tags=["访问控制"])
 
 
+async def require_admin(request: Request):
+    access = request.app.state.access
+    if access.record:
+        require(
+            "authorization" not in request.headers and access.session(request),
+            "需要 Web 管理员会话",
+            403,
+        )
+
+
 class Password(Strict):
     password: SecretStr = Field(min_length=1, max_length=256)
 
@@ -167,7 +177,8 @@ async def logout(request: Request, response: Response):
 async def password(request: Request, response: Response, body: Change):
     a = request.app.state.access
     async with a.lock:
-        require(a.session(request), "请先用 Web 密码登录", 401)
+        await require_admin(request)
+        require(a.record, "未启用鉴权", 409)
         await a.verify(body.password)
         return await a.set_password(request, response, body.new_password)
 
@@ -176,7 +187,8 @@ async def password(request: Request, response: Response, body: Change):
 async def rotate(request: Request, body: Password):
     a = request.app.state.access
     async with a.lock:
-        require(a.session(request), "请先用 Web 密码登录", 401)
+        await require_admin(request)
+        require(a.record, "未启用鉴权", 409)
         await a.verify(body.password)
         nonce = secrets.token_bytes(32)
         with a.store.db.begin() as conn:
@@ -191,7 +203,8 @@ async def rotate(request: Request, body: Password):
 async def disable(request: Request, response: Response, body: Password):
     a = request.app.state.access
     async with a.lock:
-        require(a.session(request), "请先用 Web 密码登录", 401)
+        await require_admin(request)
+        require(a.record, "未启用鉴权", 409)
         await a.verify(body.password)
         with a.store.db.begin() as conn:
             conn.exec_driver_sql("DELETE FROM access_settings")
@@ -204,5 +217,6 @@ async def disable(request: Request, response: Response, body: Password):
 @router.post("/reveal", summary="通过已登录的 Web 会话查看当前 API Key")
 async def reveal(request: Request):
     a = request.app.state.access
-    require(a.session(request), "请先用 Web 密码登录", 401)
+    await require_admin(request)
+    require(a.record, "未启用鉴权", 409)
     return {"api_key": a.key}

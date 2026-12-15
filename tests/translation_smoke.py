@@ -1,11 +1,15 @@
 """Exercise the upstream translator with synthetic text on loopback only."""
 
 import json
-import os
 import subprocess
+import sys
 import threading
+import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+
+from media_client import BASE, api
 
 
 class Stub(BaseHTTPRequestHandler):
@@ -39,28 +43,54 @@ src = Path("/tmp/synthetic.srt")
 src.write_text(
     "1\n00:00:01,000 --> 00:00:03,000\nこんにちは\n\n2\n00:00:03,000 --> 00:00:04,000\nありがとう\n"
 )
-out = Path("/tmp/zh.srt")
-subprocess.run(
-    ["/engine/bin/python", "/app/backend/worker.py", "translate", str(src), str(out)],
-    input=json.dumps(
-        dict(
-            provider="custom",
-            model="synthetic",
-            target_lang="chinese",
-            source_lang="japanese",
-            endpoint=f"http://127.0.0.1:{server.server_port}/v1",
+p = subprocess.Popen([sys.executable, "-m", "backend.main"])
+try:
+    for _ in range(90):
+        try:
+            form = api("admin/settings")
+            break
+        except OSError:
+            time.sleep(1)
+    else:
+        raise RuntimeError("API unavailable")
+    form["translation"] = dict(
+        enabled=True,
+        default_provider="stub",
+        providers={
+            "stub": dict(
+                type="custom",
+                enabled=True,
+                models=["synthetic"],
+                endpoint=f"http://127.0.0.1:{server.server_port}/v1",
+            )
+        },
+    )
+    req = urllib.request.Request(
+        BASE + "admin/settings",
+        data=json.dumps(form).encode(),
+        method="PUT",
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req) as res:
+        assert res.status == 200
+    task = json.loads(
+        subprocess.check_output(
+            ["curl", "-fsS", "-F", f"file=@{src}", BASE + "translate"]
         )
-    ).encode(),
-    check=True,
-    timeout=90,
-    cwd="/tmp",
-    env=dict(
-        os.environ,
-        PYTHONPATH="/upstream",
-        USER="worker",
-        HOME="/tmp",
-        HF_HUB_OFFLINE="1",
-    ),
-)
-assert "你好" in out.read_text() and "谢谢" in out.read_text()
-print("Translation OK")
+    )
+    path = "tasks/" + task["id"]
+    for _ in range(100):
+        t = api(path)
+        if t["status"] in ("failed", "succeeded", "canceled"):
+            break
+        time.sleep(1)
+    assert t["status"] == "succeeded", t["error"]
+    (a,) = t["artifacts"]
+    assert a["role"] == "translation" and not a["partial"]
+    text = api(path + "/artifacts/" + a["id"]).decode("utf-8-sig")
+    assert "你好" in text and "谢谢" in text
+    print("Translation OK")
+finally:
+    p.terminate()
+    p.wait()
+    server.shutdown()

@@ -84,11 +84,24 @@ def fields(mode):
     return f
 
 
+def validate_option(name, value, params):
+    rule = params.get(name)
+    require(rule, f"不支持参数 {name}")
+    if isinstance(rule, list):
+        ok = value in rule
+    else:
+        kinds = (int,) if rule["type"] == "integer" else (int, float)
+        ok = type(value) in kinds and rule["min"] <= value <= rule["max"]
+    require(ok, f"参数值无效 {name}")
+
+
 def provider_ref(p):
     return hashlib.sha256(p.model_dump_json().encode()).hexdigest()
 
 
 def key(p):
+    if p.api_key:
+        return p.api_key.get_secret_value()
     return os.getenv(p.key_env, "") if p.key_env else ""
 
 
@@ -223,13 +236,15 @@ print(json.dumps([torch.cuda.is_available(),[x for x in ['whisperjav','faster_wh
             pipelines=pipes,
             providers=providers,
             formats=["srt", "vtt", "both"],
-            task_types=["transcribe", "direct-to-english"],
+            task_types=["transcribe", "translate"],
+            subtitle_extensions=[".srt", ".vtt"],
         )
 
     def prepare(self, q):
         c = self.cfg
         defaults = c.defaults
-        e = q.engine.copy()
+        direct = q.engine.direct_to_english
+        e = q.engine.model_dump(exclude={"direct_to_english"})
         m = e.pop("pipeline", defaults.pipeline)
         lang = e.pop("language", defaults.language)
         device = e.pop("device", c.execution.device)
@@ -241,7 +256,15 @@ print(json.dumps([torch.cuda.is_available(),[x for x in ['whisperjav','faster_wh
         pipe = caps["pipelines"][m]
         require(pipe["available"], "流水线缺少 " + ",".join(pipe["missing"]))
         jp = m == "balanced" and lang == "japanese"
-        model = e.pop("model", defaults.balanced.get("japanese_model") if jp else None)
+        preferred = (
+            defaults.model
+            if (m, lang) == (defaults.pipeline, defaults.language)
+            else None
+        )
+        model = e.pop(
+            "model",
+            preferred or (defaults.balanced.get("japanese_model") if jp else None),
+        )
         if model is None:
             model = next(
                 (
@@ -296,18 +319,9 @@ print(json.dumps([torch.cuda.is_available(),[x for x in ['whisperjav','faster_wh
             )
         if m == "qwen":
             e.setdefault("qwen_segmenter", "silero-v4.0")
-            require(q.task_type == "transcribe", "Qwen 仅转写")
+            require(not direct, "Qwen 仅转写")
         for k, val in e.items():
-            f = pipe["parameters"].get(k)
-            require(f, f"不支持参数 {k}")
-            if isinstance(f, list):
-                ok = val in f
-            else:
-                ok = (
-                    type(val) in ([int] if f["type"] == "integer" else [int, float])
-                    and f["min"] <= val <= f["max"]
-                )
-            require(ok, f"参数值无效 {k}")
+            validate_option(k, val, pipe["parameters"])
         require(
             "scene_clustering_threshold" not in e
             or e.get("scene_detection_method", "semantic") == "semantic",
@@ -335,21 +349,14 @@ print(json.dumps([torch.cuda.is_available(),[x for x in ['whisperjav','faster_wh
                 ),
                 "已关闭语音检测",
             )
-        t = q.translation
         ref = None
-        if t.enabled:
-            require(
-                q.task_type == "transcribe" and lang != "chinese",
-                "中文翻译需要非中文原文转写",
-            )
-            require(t.provider in caps["providers"], "翻译未启用或配置不可用")
-            p = c.translation.providers[t.provider]
-            t.model = t.model or p.models[0]
-            require(t.model in p.models, "翻译模型未许可")
-            ref = provider_ref(p)
+        if q.translation.enabled:
+            require(not direct, "直接英译与中文翻译互斥")
+            ref = self.translation_options(q.translation, lang)
         q.output.format = q.output.format or defaults.output_format
         require(q.output.format in caps["formats"], "格式无效")
         return dict(
+            direct_to_english=direct,
             pipeline=m,
             language=lang,
             device=device,
@@ -360,6 +367,30 @@ print(json.dumps([torch.cuda.is_available(),[x for x in ['whisperjav','faster_wh
             options=e,
             threads=c.execution.cpu_threads_per_task,
             provider_ref=ref,
+        )
+
+    def translation_options(self, t, lang):
+        c = self.cfg.translation
+        require(lang in LANG and lang != "chinese", "中文翻译需要非中文原文")
+        t.provider = t.provider or c.default_provider
+        t.tone = t.tone or c.tone
+        p = c.providers.get(t.provider)
+        require(
+            c.enabled and p and usable(p) and "PySubtrans" in self.modules,
+            "翻译未启用或配置不可用",
+        )
+        preferred = c.default_model if t.provider == c.default_provider else None
+        t.model = t.model or preferred or p.models[0]
+        require(t.model in p.models, "翻译模型未许可")
+        return provider_ref(p)
+
+    def prepare_translation(self, q, lang):
+        q.output.format = q.output.format or self.cfg.defaults.output_format
+        require(q.output.format in ("srt", "vtt", "both"), "格式无效")
+        return dict(
+            language=lang,
+            provider_ref=self.translation_options(q.translation, lang),
+            threads=self.cfg.execution.cpu_threads_per_task,
         )
 
     def command(self, task, source, work):
@@ -377,7 +408,7 @@ print(json.dumps([torch.cuda.is_available(),[x for x in ['whisperjav','faster_wh
             "--language",
             a["language"],
             "--subs-language",
-            "native" if q["task_type"] == "transcribe" else "direct-to-english",
+            "direct-to-english" if a["direct_to_english"] else "native",
             "--device",
             a["device"],
             "--output-format",

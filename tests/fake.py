@@ -10,7 +10,7 @@ if sys.argv[1] == "translate":
     p = json.load(sys.stdin)
     assert p["api_key"] == "hidden"
     s = src.read_text()
-    if "attempts/1/" in str(out):
+    if "attempts/1/" in str(out) and p["model"] != "sample":
         s = s.split("\n\n")[0]
         print("TRANSLATION INCOMPLETE")
     out.write_text(s)

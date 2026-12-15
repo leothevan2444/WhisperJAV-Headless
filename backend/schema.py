@@ -4,7 +4,7 @@ from typing import Literal
 
 import yaml
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, SecretStr, StrictBool
 
 
 class Strict(BaseModel):
@@ -20,7 +20,6 @@ class Storage(Strict):
     data_dir: Path
     models_dir: Path
     cache_dir: Path
-    allowed_input_roots: list[Path]
     max_upload_mb: PositiveInt = 2048
 
 
@@ -50,18 +49,23 @@ class Model(Strict):
     version: str = "local"
 
 
+ProviderType = Literal[
+    "deepseek",
+    "openrouter",
+    "gemini",
+    "claude",
+    "gpt",
+    "glm",
+    "groq",
+    "ollama",
+    "custom",
+]
+Tone = Literal["standard", "contextual", "pornify"]
+
+
 class Provider(Strict):
-    type: Literal[
-        "deepseek",
-        "openrouter",
-        "gemini",
-        "claude",
-        "gpt",
-        "glm",
-        "groq",
-        "ollama",
-        "custom",
-    ]
+    type: ProviderType
+    api_key: SecretStr | None = Field(None, exclude=True)
     models: list[str] = Field(min_length=1)
     endpoint: str | None = None
     key_env: str | None = None
@@ -69,11 +73,15 @@ class Provider(Strict):
 
 
 class TranslationConfig(Strict):
+    default_provider: str | None = None
+    default_model: str | None = None
+    tone: Tone = "standard"
     enabled: bool = False
     providers: dict[str, Provider] = {}
 
 
 class Defaults(Strict):
+    model: str | None = None
     pipeline: str = "balanced"
     language: str = "japanese"
     sensitivity: str = "aggressive"
@@ -97,32 +105,52 @@ def settings():
     return Settings.model_validate(yaml.safe_load(p.read_text()))
 
 
-class Input(Strict):
-    type: Literal["path", "upload"]
-    path: str | None = None
+TaskType = Literal["transcribe", "translate"]
 
 
-class Translation(Strict):
-    enabled: bool = False
+class TranslateOptions(Strict):
     provider: str | None = None
     model: str | None = None
     target: Literal["chinese"] = "chinese"
-    tone: Literal["standard", "contextual", "pornify"] = "standard"
+    tone: Tone | None = None
 
 
-class Output(Strict):
+class Translation(TranslateOptions):
+    enabled: bool = False
+
+
+class SubtitleOutput(Strict):
     format: Literal["srt", "vtt", "both"] | None = None
+
+
+class Output(SubtitleOutput):
     signature: bool = True
 
 
-class Submit(Strict):
-    input: Input
-    task_type: Literal["transcribe", "direct-to-english"] = "transcribe"
+class Job(Strict):
     priority: int = Field(0, ge=-100, le=100)
     client_id: str | None = Field(None, max_length=128)
-    engine: dict[str, str | int | float] = {}
+
+
+class EngineOptions(Strict):
+    model_config = ConfigDict(extra="allow")
+    __pydantic_extra__: dict[str, str | int | float] = Field(init=False)
+    direct_to_english: StrictBool = False
+
+
+class Submit(Job):
+    engine: EngineOptions = EngineOptions()
     translation: Translation = Translation()
     output: Output = Output()
+
+
+class AppendTranslation(Job):
+    translation: TranslateOptions = TranslateOptions()
+    output: SubtitleOutput = SubtitleOutput()
+
+
+class SubtitleUpload(AppendTranslation):
+    language: Literal["japanese", "korean", "english"] | None = None
 
 
 def require(ok, why, code=422):

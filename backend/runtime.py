@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .engine import Engine, key, provider_ref, usable
-from .files import cues, prepare_source, publish, validate
+from .files import cues, publish, validate
 from .schema import require
 from .store import FINAL, Store
 
@@ -32,14 +32,30 @@ class Runtime:
         self.active = {}
         self.stopping = False
         self.last_sweep = 0
+        self.update_limits()
+
+    def update_limits(self):
+        c = self.cfg.execution
         self.limits = dict(
-            cpu=c.execution.max_cpu_tasks,
-            cuda=c.execution.max_gpu_tasks,
-            translation=c.execution.max_translation_tasks,
+            cpu=c.max_cpu_tasks,
+            cuda=c.max_gpu_tasks,
+            translation=c.max_translation_tasks,
         )
 
     def folder(self, t):
         return self.root / "tasks" / t["id"]
+
+    def upload(self, t):
+        ext = (
+            ".srt"
+            if t["task_type"] == "translate"
+            else Path(t["input_name"]).suffix.lower()
+        )
+        return self.root / "uploads" / t["id"] / ("source" + ext)
+
+    def input_available(self, t):
+        p = self.upload(t)
+        return not p.parent.is_symlink() and not p.is_symlink() and p.is_file()
 
     def attempt(self, t):
         return self.folder(t) / "attempts" / str(t["attempt"])
@@ -70,14 +86,15 @@ class Runtime:
             if id in self.active:
                 continue
             tr = t["stage"] == "waiting_translation"
-            if t["status"] != "queued" and not tr:
+            if t["status"] != "queued":
                 continue
             slot = "translation" if tr else t["effective"]["device"]
             if used[slot] >= self.limits[slot]:
                 continue
             if not self.db.claim(
                 t,
-                *(["translating", "translating"] if tr else ["preparing", "preparing"]),
+                "running",
+                "translating" if tr else "preparing",
             ):
                 continue
             used[slot] += 1
@@ -109,7 +126,7 @@ class Runtime:
         if t["status"] in ("canceling", "canceled"):
             return t
         require(
-            t["status"] not in FINAL and t["status"] != "finalizing",
+            t["status"] not in FINAL and t["stage"] not in ("validating", "finalizing"),
             "已结束或正在提交产物",
             409,
         )
@@ -127,6 +144,18 @@ class Runtime:
             self.db.set(t, "canceled", "canceled")
         return t
 
+    def has_original(self, t):
+        return (
+            t["task_type"] == "transcribe"
+            and self.originals(t).is_file()
+            and any(a["role"] == "original" for a in t["artifacts"])
+        )
+
+    def translation_retry(self, t):
+        if t["task_type"] == "translate":
+            return self.input_available(t)
+        return t["request"]["translation"]["enabled"] and self.has_original(t)
+
     def retry(self, id):
         t = self.db.get(id)
         require(
@@ -134,12 +163,8 @@ class Runtime:
             "只能重试已失败的任务",
             409,
         )
-        tr = (
-            t["request"]["translation"]["enabled"]
-            and self.originals(t).is_file()
-            and any(a["role"] == "original" for a in t["artifacts"])
-        )
-        require(tr or Path(t["source"]["path"]).is_file(), "输入已清理", 409)
+        tr = self.translation_retry(t)
+        require(tr or self.input_available(t), "输入已清理", 409)
         t["attempt"] += 1
         t["artifacts"] = [a for a in t["artifacts"] if tr and a["role"] == "original"]
         t["warnings"] = [w for w in t["warnings"] if tr and w in ("suspect", "empty")]
@@ -296,7 +321,12 @@ class Runtime:
         ):
             raise Failure("translation_config_changed")
         src = self.attempt(t) / "temp" / "source.srt"
-        shutil.copyfile(self.originals(t), src)
+        original = (
+            self.upload(t) if t["task_type"] == "translate" else self.originals(t)
+        )
+        if not original.is_file():
+            raise Failure("input_missing")
+        shutil.copyfile(original, src)
         out = self.attempt(t) / "output" / "translated.srt"
         params = dict(
             source_lang=t["effective"]["language"],
@@ -313,7 +343,7 @@ class Runtime:
         if not out.is_file() or not cues(out):
             raise Failure("translation_missing")
         incomplete = incomplete or len(cues(out)) < len(cues(src))
-        self.db.set(t, "finalizing", "finalizing")
+        self.db.set(t, "running", "finalizing")
         if incomplete:
             t["warnings"].append("translation_incomplete")
         await self.export(t, out, "translation", incomplete)
@@ -333,16 +363,12 @@ class Runtime:
         ):
             raise Failure("engine_config_changed")
         work = self.attempt(t)
-        src = work / "temp" / ("source" + Path(t["source"]["path"]).suffix.lower())
-        roots = (
-            self.cfg.storage.allowed_input_roots
-            if t["request"]["input"]["type"] == "path"
-            else [self.root / "uploads"]
-        )
-        await prepare_source(t, src, roots)
+        if not self.input_available(t):
+            raise Failure("input_missing")
+        src = self.upload(t)
         self.db.set(t, "running", "starting")
         await self.execute(t, engine.command(t, src, work))
-        self.db.set(t, "finalizing", "validating")
+        self.db.set(t, "running", "validating")
         p = validate(work / "output", t)
         if p:
             await self.export(t, p, "original")
@@ -350,7 +376,7 @@ class Runtime:
         if t["request"]["translation"]["enabled"]:
             if not p:
                 raise Failure("nothing_to_translate")
-            self.db.set(t, "translating", "waiting_translation")
+            self.db.set(t, "queued", "waiting_translation")
             return False
         return True
 
@@ -382,7 +408,6 @@ class Runtime:
                 else "worker_error"
             )
             if isinstance(ex, Failure) or str(ex) in [
-                "input_changed",
                 "engine_failed",
                 "engine_skipped",
                 "missing_output",

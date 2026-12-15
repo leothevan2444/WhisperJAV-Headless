@@ -5,7 +5,6 @@ storage:
   data_dir: /data
   models_dir: /models
   cache_dir: /cache
-  allowed_input_roots: [/media]
   max_upload_mb: 2048
 execution:
   device: cpu

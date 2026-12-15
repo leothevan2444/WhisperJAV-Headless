@@ -265,7 +265,7 @@ table {
   border-spacing: 0;
   table-layout: fixed;
   width: 100%;
-  min-width: 1050px;
+  min-width: 1100px;
   font-variant-numeric: tabular-nums;
 }
 thead {
@@ -290,13 +290,16 @@ th {
 th:first-child {
   width: auto;
 }
-th:nth-child(3) {
+th:nth-child(2) {
+  width: 65px;
+}
+th:nth-child(4) {
   width: 150px;
 }
-th:nth-child(5) {
+th:nth-child(6) {
   width: 165px;
 }
-th:nth-child(6),
+th:nth-child(9),
 th:nth-child(7),
 th:nth-child(8) {
   width: 72px;
@@ -534,7 +537,7 @@ summary {
   nav i,
   nav .spacer,
   header a svg,
-  header button svg,
+  .workspace > header button svg,
   nav button:not(.primary) svg {
     display: none;
   }
@@ -584,4 +587,52 @@ summary {
   .defaults label:nth-child(3) {
     grid-column: 1/-1;
   }
+}
+.editor fieldset {
+  padding: 0;
+  margin: 0;
+  border: 0;
+  min-width: 0;
+}
+.editor .tabs {
+  margin: 10px 0;
+}
+.editor .provider {
+  border-top: 1px solid var(--line);
+  margin-top: 12px;
+}
+.provider .grid {
+  margin-top: 5px;
+}
+.provider .long {
+  grid-column: span 2;
+}
+.editor .savebar {
+  position: sticky;
+  bottom: -12px;
+  background: white;
+  border-top: 1px solid var(--line);
+  padding: 4px 0 10px;
+  margin-top: 8px;
+}
+.editor .buttons {
+  margin-top: 6px;
+}
+.editor .buttons > input {
+  flex: 1;
+}
+.editor .grid input:not([type="checkbox"]):invalid {
+  border-color: #ac3033;
+}
+.editor p {
+  font-size: 12px;
+}
+@media (max-width: 600px) {
+  .editor .savebar {
+    bottom: -9px;
+  }
+}
+
+footer {
+  flex-wrap: wrap;
 }

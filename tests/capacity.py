@@ -1,38 +1,20 @@
 """Run inside one test container per (parallelism, threads) pair."""
 
-import json
 import os
 import subprocess
 import sys
 import time
-import urllib.request as u
 from datetime import datetime
 from pathlib import Path
 
 import yaml
+from media_client import api, upload
 
 n, threads = map(int, sys.argv[1:])
 c = yaml.safe_load(Path(os.environ["HEADLESS_CONFIG"]).read_text())
 c["execution"].update(max_cpu_tasks=n, cpu_threads_per_task=threads)
 os.environ["HEADLESS_CONFIG"] = "/tmp/capacity.yaml"
 Path("/tmp/capacity.yaml").write_text(yaml.safe_dump(c))
-
-
-def api(path, body=None):
-    r = u.Request(
-        "http://127.0.0.1:8080/api/v1/" + path,
-        body,
-        headers={
-            "Content-Type": "application/json",
-            **(
-                {"Authorization": "Bearer " + key}
-                if (key := os.getenv("HEADLESS_API_KEY"))
-                else {}
-            ),
-        },
-    )
-    with u.urlopen(r) as res:
-        return json.load(res)
 
 
 p = subprocess.Popen([sys.executable, "-m", "backend.main"])
@@ -44,10 +26,7 @@ try:
         except OSError:
             time.sleep(1)
     start = time.monotonic()
-    ids = [
-        api("tasks", b'{"input":{"type":"path","path":"/media/ref.mp4"}}')["id"]
-        for i in range(n)
-    ]
+    ids = [upload()["id"] for _ in range(n)]
     peak = 0
     busy = 0
     for i in range(1200):

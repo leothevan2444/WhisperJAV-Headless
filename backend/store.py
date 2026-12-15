@@ -73,14 +73,29 @@ class Store:
     def counts(self):
         return dict(self.rows("SELECT status,count(*) FROM tasks GROUP BY status"))
 
-    def tasks(self, status, limit, offset, search, sort, descending):
+    def by_type(self):
+        return dict(
+            self.rows(
+                "SELECT json_extract(body,'$.task_type'),count(*) FROM tasks GROUP BY 1"
+            )
+        )
+
+    def waiting(self):
+        return dict(
+            self.rows("""SELECT CASE WHEN json_extract(body,'$.stage')='waiting_translation'
+            THEN 'translation' ELSE json_extract(body,'$.effective.device') END,count(*)
+            FROM tasks WHERE status='queued' GROUP BY 1""")
+        )
+
+    def tasks(self, status, limit, offset, search, sort, descending, task_type):
         columns = {
             "created_at": "seq",
+            "task_type": "json_extract(body,'$.task_type')",
             "priority": "priority",
             "status": "status",
-            "name": "json_extract(body,'$.source.name') COLLATE NOCASE",
+            "name": "json_extract(body,'$.input_name') COLLATE NOCASE",
             "pipeline": "json_extract(body,'$.effective.pipeline')",
-            "model": "json_extract(body,'$.effective.model')",
+            "model": "coalesce(json_extract(body,'$.effective.model'),json_extract(body,'$.request.translation.model'))",
             "device": "json_extract(body,'$.effective.device')",
             "language": "json_extract(body,'$.effective.language')",
             "stage": "json_extract(body,'$.stage')",
@@ -88,8 +103,11 @@ class Store:
         require(sort in columns, "排序列无效")
         where = " WHERE (? IS NULL OR status=?)"
         args = [status, status]
+        if task_type:
+            where += " AND json_extract(body,'$.task_type')=?"
+            args.append(task_type)
         if term := search.strip():
-            where += """ AND (instr(lower(json_extract(body,'$.source.name')),lower(?))
+            where += """ AND (instr(lower(json_extract(body,'$.input_name')),lower(?))
                 OR instr(lower(id),lower(?))
                 OR instr(lower(json_extract(body,'$.request.client_id')),lower(?)))"""
             args.extend([term] * 3)
@@ -113,16 +131,29 @@ class Store:
             require(digest == rows[0][0], "幂等键已用于其他请求", 409)
             return self.get(rows[0][1])
 
-    def create(self, id, q, e, source, key, digest):
+    def create(
+        self,
+        id,
+        q,
+        e,
+        input_name,
+        key,
+        digest,
+        *,
+        task_type="transcribe",
+        source_task_id=None,
+    ):
         ts = now()
         t = dict(
             id=id,
+            task_type=task_type,
+            source_task_id=source_task_id,
             created_at=ts,
             queued_at=ts,
             priority=q.priority,
             request=q.model_dump(),
             effective=e,
-            source=source,
+            input_name=input_name,
             attempt=1,
             artifacts=[],
             warnings=[],
@@ -136,14 +167,18 @@ class Store:
                 c.exec_driver_sql(
                     "INSERT INTO idempotency_keys VALUES(?,?,?)", (key, digest, id)
                 )
-            self.write(c, t, "queued", "queued")
+            self.write(
+                c,
+                t,
+                "queued",
+                "waiting_translation" if task_type == "translate" else "queued",
+            )
         return t
 
     def write(self, c, t, status, stage, **kw):
         ts = now()
-        if status == "queued":
+        if status == "queued" and t.get("status") != "running":
             t.update(
-                queued_at=ts,
                 error=None,
                 started_at=None,
                 ended_at=None,
@@ -152,7 +187,9 @@ class Store:
             )
         if status in FINAL:
             t["ended_at"] = ts
-        if status == "preparing" or (status == "translating" and not t["started_at"]):
+        elif status == "queued":
+            t["queued_at"] = ts
+        if status == "running" and not t["started_at"]:
             t["started_at"] = ts
         if stage != t.get("stage"):
             t["progress"] = {"percent": None}

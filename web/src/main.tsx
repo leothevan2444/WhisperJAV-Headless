@@ -1,9 +1,12 @@
+import { ServiceEditor } from "./service";
 import { AccessSettings, Login, useAccess } from "./access";
 import React, { useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import "./style.css";
 type Dict = Record<string, any>;
 const labels: Dict = {
+  transcribe: "转写",
+  translate: "翻译",
   queued: "排队中",
   preparing: "准备中",
   running: "运行中",
@@ -43,7 +46,7 @@ const labels: Dict = {
   suspect: "覆盖偏低，请复核",
   translation_incomplete: "部分字幕未翻译",
   translation_failed: "翻译失败，请检查供应商配置",
-  input_changed: "输入文件已变化，请重新提交",
+  input_missing: "上传文件已清理或不可用，请重新提交",
   engine_failed: "引擎执行失败",
   bad_manifest: "没有可验证的引擎运行清单",
   missing_output: "未找到完整的原文字幕",
@@ -59,7 +62,14 @@ const labels: Dict = {
   service_interrupted: "服务中断，可重新执行",
   nothing_to_translate: "没有可翻译内容",
 };
-const states = Object.keys(labels).slice(0, 9);
+const states = [
+  "queued",
+  "running",
+  "canceling",
+  "succeeded",
+  "failed",
+  "canceled",
+];
 const terminal = (t: Dict) =>
   ["failed", "canceled", "succeeded"].includes(t.status);
 const when = (x: string) =>
@@ -78,7 +88,13 @@ async function api(path: string, init: RequestInit = {}, blob = false) {
     throw Error(
       typeof d.detail === "string"
         ? d.detail
-        : JSON.stringify(d.detail || r.status),
+        : Array.isArray(d.detail)
+          ? d.detail
+              .map(
+                (item: Dict) => item.loc.slice(1).join(".") + " · " + item.msg,
+              )
+              .join("，")
+          : String(r.status),
     );
   }
   return blob ? r.blob() : r.json();
@@ -111,6 +127,7 @@ function Select({
   );
 }
 function Submit({
+  source,
   caps,
   settings,
   done,
@@ -118,19 +135,26 @@ function Submit({
 }: {
   caps: Dict;
   settings: Dict;
+  source?: Dict;
   done: (id: string) => void;
   pending: (v: boolean) => void;
 }) {
-  const [upload, setUpload] = useState(false),
-    [mode, modeSet] = useState(settings.defaults.pipeline),
+  const [subtitle, chooseSubtitle] = useState(!!source);
+  const [mode, modeSet] = useState(settings.defaults.pipeline),
     [lang, setLang] = useState(settings.defaults.language),
     [model, setModel] = useState(""),
     [device, setDevice] = useState(settings.execution.device),
     [fmt, setFmt] = useState(settings.defaults.output_format),
     [out, setOut] = useState("原文"),
-    [provider, setProvider] = useState(""),
-    [tm, setTm] = useState(""),
-    [tone, setTone] = useState("standard"),
+    [provider, setProvider] = useState(
+      caps.providers[settings.translation.default_provider]
+        ? settings.translation.default_provider
+        : "",
+    ),
+    [tm, setTm] = useState(
+      provider ? settings.translation.default_model || "" : "",
+    ),
+    [tone, setTone] = useState(settings.translation.tone),
     [extra, setExtra] = useState<Dict>({}),
     [busy, setBusy] = useState(false),
     [err, setErr] = useState("");
@@ -140,7 +164,7 @@ function Submit({
       (k) =>
         pipe.models[k].available && pipe.models[k].languages.includes(lang),
     );
-  const zh = out === "原文 + 中文";
+  const zh = subtitle || out === "原文 + 中文";
   async function send(ev: React.FormEvent<HTMLFormElement>) {
     ev.preventDefault();
     setBusy(true);
@@ -148,42 +172,55 @@ function Submit({
     setErr("");
     const f = new FormData(ev.currentTarget);
     const opts = {
-      input: upload
-        ? { type: "upload" }
-        : { type: "path", path: f.get("path") },
       client_id: f.get("client_id") || undefined,
       priority: Number(f.get("priority")),
-      task_type: out === "直接转英文" ? "direct-to-english" : "transcribe",
-      engine: {
-        pipeline: mode,
-        language: lang,
-        device,
-        ...(model && { model }),
-        ...extra,
-      },
+      ...(subtitle
+        ? source
+          ? {}
+          : { language: lang }
+        : {
+            engine: {
+              pipeline: mode,
+              language: lang,
+              device,
+              direct_to_english: out === "直接转英文",
+              ...(model && { model }),
+              ...extra,
+            },
+          }),
       translation: zh
-        ? { enabled: true, provider, model: tm || undefined, tone }
+        ? {
+            ...(!subtitle && { enabled: true }),
+            provider,
+            model: tm || undefined,
+            tone,
+          }
         : { enabled: false },
-      output: { format: fmt, signature: f.has("signature") },
+      output: {
+        format: fmt,
+        ...(!subtitle && { signature: f.has("signature") }),
+      },
     };
     const form = new FormData();
-    if (upload) {
+    if (!source) {
       form.set("file", f.get("file")!);
       form.set("request", JSON.stringify(opts));
     }
+    const route = source
+      ? "tasks/" + source.id + "/translate"
+      : subtitle
+        ? "translate"
+        : "transcribe";
     try {
-      done(
-        (
-          await api("tasks", {
-            method: "POST",
-            headers: {
-              ...(!upload && { "Content-Type": "application/json" }),
-              "Idempotency-Key": idem.current,
-            },
-            body: upload ? form : JSON.stringify(opts),
-          })
-        ).id,
-      );
+      const t = await api(route, {
+        method: "POST",
+        headers: {
+          "Idempotency-Key": idem.current,
+          ...(source && { "Content-Type": "application/json" }),
+        },
+        body: source ? JSON.stringify(opts) : form,
+      });
+      done(t.id);
     } catch (e) {
       setErr(String(e));
     } finally {
@@ -199,92 +236,142 @@ function Submit({
         (idem.current = crypto.randomUUID?.() ?? Math.random().toString(36))
       }
     >
-      <h2>输入文件</h2>
-      <div className="tabs">
-        {["服务端路径", "上传音频"].map((v, i) => (
-          <button
-            type="button"
-            className={upload === !!i ? "chosen" : ""}
-            key={v}
-            onClick={() => setUpload(!!i)}
-          >
-            {v}
-          </button>
-        ))}
-      </div>
-      {upload ? (
-        <input
-          aria-label="音频"
-          type="file"
-          accept={caps.audio_extensions.join(",")}
-          required
-          name="file"
-        />
+      {source ? (
+        <p>
+          使用「{source.input_name}」的原文字幕创建独立翻译任务。源语言为
+          {text(
+            source.effective.direct_to_english
+              ? "english"
+              : source.effective.language,
+          )}
+          。
+        </p>
       ) : (
-        <input
-          aria-label="路径"
-          name="path"
-          placeholder="/media/example.mp4"
-          required
-        />
+        <>
+          <div className="tabs">
+            {["音视频转写", "字幕翻译"].map((title, i) => (
+              <button
+                type="button"
+                disabled={busy}
+                key={title}
+                className={subtitle === !!i ? "chosen" : ""}
+                onClick={() => {
+                  if (subtitle === !!i) return;
+                  chooseSubtitle(!!i);
+                  setLang(
+                    i && settings.defaults.language === "chinese"
+                      ? "japanese"
+                      : settings.defaults.language,
+                  );
+                  setOut("原文");
+                  setExtra({});
+                  setModel("");
+                  setErr("");
+                  idem.current =
+                    crypto.randomUUID?.() ?? Math.random().toString(36);
+                }}
+              >
+                {title}
+              </button>
+            ))}
+          </div>
+          <h2>{subtitle ? "上传 SRT 或 VTT 字幕" : "上传音频或视频"}</h2>
+          <input
+            key={String(subtitle)}
+            aria-label={subtitle ? "字幕文件" : "音频或视频"}
+            type="file"
+            required
+            name="file"
+            accept={(subtitle
+              ? caps.subtitle_extensions
+              : [...caps.audio_extensions, ...caps.video_extensions]
+            ).join(",")}
+            onChange={(e) => {
+              const el = e.currentTarget;
+              el.setCustomValidity(
+                (el.files?.[0]?.size ?? 0) >
+                  settings.storage.max_upload_mb * 1024 ** 2
+                  ? "文件超过上传上限"
+                  : "",
+              );
+            }}
+          />
+          <p>
+            每次一个文件，最大 {settings.storage.max_upload_mb} MiB。
+            {subtitle ? "字幕须为 UTF-8 编码。" : "视频须包含音轨。"}
+          </p>
+        </>
       )}
-      <p>
-        {upload
-          ? "最大 " + settings.storage.max_upload_mb + " MiB"
-          : "允许的服务端目录 " +
-            settings.storage.allowed_input_roots.join("、")}
-      </p>
-      <h2>识别与输出</h2>
+      <h2>{subtitle ? "翻译与输出" : "识别与输出"}</h2>
       <div className="grid defaults">
-        <Select
-          title="流水线"
-          options={Object.keys(caps.pipelines)}
-          value={mode}
-          change={(v) => {
-            modeSet(v);
-            setModel("");
-            setExtra({});
-            setOut("原文");
-          }}
-        />
-        <Select
-          title="源语言"
-          options={caps.languages}
-          value={lang}
-          change={(v) => {
-            setLang(v);
-            setModel("");
-            setOut("原文");
-          }}
-        />
-        <Select
-          title="模型"
-          options={models}
-          value={model}
-          change={setModel}
-          blank={
-            "默认 · " +
-            (mode === "balanced" && lang === "japanese"
-              ? settings.defaults.balanced.japanese_model || models[0] || "无"
-              : models[0] || "无")
-          }
-        />
-        <Select
-          title="设备"
-          options={["auto", ...caps.devices]}
-          value={device}
-          change={setDevice}
-        />
-        <Select
-          title="目标字幕"
-          options={[
-            "原文",
-            ...(mode !== "qwen" ? ["直接转英文"] : []),
-            ...(lang !== "chinese" ? ["原文 + 中文"] : []),
-          ]}
-          value={out}
-          change={setOut}
-        />
+        {subtitle ? (
+          !source && (
+            <Select
+              title="字幕源语言"
+              options={caps.languages.filter((l: string) => l !== "chinese")}
+              value={lang}
+              change={setLang}
+            />
+          )
+        ) : (
+          <>
+            <Select
+              title="流水线"
+              options={Object.keys(caps.pipelines)}
+              value={mode}
+              change={(v) => {
+                modeSet(v);
+                setModel("");
+                setExtra({});
+                setOut("原文");
+              }}
+            />
+            <Select
+              title="源语言"
+              options={caps.languages}
+              value={lang}
+              change={(v) => {
+                setLang(v);
+                setModel("");
+                setOut("原文");
+              }}
+            />
+            <Select
+              title="模型"
+              options={models}
+              value={model}
+              change={setModel}
+              blank={
+                "默认 · " +
+                (mode === settings.defaults.pipeline &&
+                lang === settings.defaults.language &&
+                settings.defaults.model
+                  ? settings.defaults.model
+                  : mode === "balanced" && lang === "japanese"
+                    ? settings.defaults.balanced.japanese_model ||
+                      models[0] ||
+                      "无"
+                    : models[0] || "无")
+              }
+            />
+            <Select
+              title="设备"
+              options={["auto", ...caps.devices]}
+              value={device}
+              change={setDevice}
+            />
+            <Select
+              title="目标字幕"
+              options={[
+                "原文",
+                ...(mode !== "qwen" ? ["直接转英文"] : []),
+                ...(lang !== "chinese" ? ["原文 + 中文"] : []),
+              ]}
+              value={out}
+              change={setOut}
+            />
+          </>
+        )}
         <Select
           title="字幕格式"
           options={caps.formats}
@@ -292,7 +379,7 @@ function Submit({
           change={setFmt}
         />
       </div>
-      {(!pipe.available || !models.length) && (
+      {!subtitle && (!pipe.available || !models.length) && (
         <p className="error">
           当前组合不可用 · {pipe.missing.join("、") || "没有匹配语言的权重"}
         </p>
@@ -312,7 +399,11 @@ function Submit({
               blank="请选择"
               change={(v) => {
                 setProvider(v);
-                setTm("");
+                setTm(
+                  v === settings.translation.default_provider
+                    ? settings.translation.default_model || ""
+                    : "",
+                );
               }}
             />
             <Select
@@ -348,50 +439,56 @@ function Submit({
             客户端标识
             <input name="client_id" maxLength={128} />
           </label>
-          {Object.entries(pipe.parameters).map(([k, f]: [string, any]) => {
-            const set = (v: string) => {
-              let next = { ...extra };
-              if (!v) delete next[k];
-              else next[k] = Array.isArray(f) ? v : Number(v);
-              setExtra(next);
-            };
-            return Array.isArray(f) ? (
-              <Select
-                title={text(k)}
-                key={k}
-                value={extra[k] ?? ""}
-                options={f}
-                blank="默认"
-                change={set}
-              />
-            ) : (
-              <label key={k}>
-                {text(k)}
-                <input
-                  placeholder="默认"
-                  type="number"
-                  min={f.min}
-                  max={f.max}
-                  step={f.type === "integer" ? 1 : "any"}
-                  value={extra[k] ?? ""}
-                  onChange={(e) => set(e.target.value)}
-                />
+          {!subtitle && (
+            <>
+              {Object.entries(pipe.parameters).map(([k, f]: [string, any]) => {
+                const set = (v: string) => {
+                  let next = { ...extra };
+                  if (!v) delete next[k];
+                  else next[k] = Array.isArray(f) ? v : Number(v);
+                  setExtra(next);
+                };
+                return Array.isArray(f) ? (
+                  <Select
+                    title={text(k)}
+                    key={k}
+                    value={extra[k] ?? ""}
+                    options={f}
+                    blank="默认"
+                    change={set}
+                  />
+                ) : (
+                  <label key={k}>
+                    {text(k)}
+                    <input
+                      placeholder="默认"
+                      type="number"
+                      min={f.min}
+                      max={f.max}
+                      step={f.type === "integer" ? 1 : "any"}
+                      value={extra[k] ?? ""}
+                      onChange={(e) => set(e.target.value)}
+                    />
+                  </label>
+                );
+              })}
+              <label>
+                <span>
+                  <input type="checkbox" defaultChecked name="signature" />{" "}
+                  保留引擎签名
+                </span>
               </label>
-            );
-          })}
-          <label>
-            <span>
-              <input type="checkbox" defaultChecked name="signature" />{" "}
-              保留引擎签名
-            </span>
-          </label>
+            </>
+          )}
         </div>
       </details>
       {err && <p className="error">{err}</p>}
       <button
         className="primary"
         disabled={
-          busy || !pipe.available || !models.length || (zh && !provider)
+          busy ||
+          (!subtitle && (!pipe.available || !models.length)) ||
+          (zh && !caps.providers[provider])
         }
       >
         {busy ? "正在提交…" : "加入队列"}
@@ -480,12 +577,18 @@ function Modal({
   );
 }
 function Options({
+  save,
+  dirty,
+  busy,
   caps,
   settings,
   access,
 }: {
   caps: Dict;
   settings: Dict;
+  save: (s: Dict) => Promise<Dict>;
+  dirty: (v: boolean) => void;
+  busy: boolean;
   access: ReturnType<typeof useAccess>;
 }) {
   const [tab, change] = useState("访问控制");
@@ -496,6 +599,7 @@ function Options({
           <button
             key={t}
             className={t === tab ? "chosen" : ""}
+            disabled={busy}
             onClick={() => change(t)}
           >
             {t}
@@ -530,49 +634,27 @@ function Options({
             </details>
           ))}
         </>
-      ) : (
-        <>
-          <h2>服务配置 · 只读</h2>
-          <dl>
-            {Object.entries({
-              默认流水线: settings.defaults.pipeline,
-              默认语言: text(settings.defaults.language),
-              CPU并发: settings.execution.max_cpu_tasks,
-              每任务线程: settings.execution.cpu_threads_per_task,
-              翻译并发: settings.execution.max_translation_tasks,
-              翻译服务: Object.keys(caps.providers).join("、") || "无可用服务",
-              允许目录: settings.storage.allowed_input_roots.join("、"),
-              上传上限: settings.storage.max_upload_mb + " MiB",
-              字幕保留: settings.retention.artifacts_days + " 天",
-              历史保留: settings.retention.history_days + " 天",
-            }).map(([k, v]) => (
-              <div key={k}>
-                <dt>{k}</dt>
-                <dd>{v}</dd>
-              </div>
-            ))}
-          </dl>
-          <details>
-            <summary>完整配置</summary>
-            <pre>
-              {JSON.stringify(
-                { ...settings, providers: caps.providers },
-                null,
-                2,
-              )}
-            </pre>
-          </details>
-        </>
-      )}
+      ) : null}
+      <div hidden={tab !== "服务配置"}>
+        <ServiceEditor
+          settings={settings}
+          caps={caps}
+          authenticated={access.access!.authenticated}
+          save={save}
+          dirty={dirty}
+          busy={busy}
+        />
+      </div>
     </>
   );
 }
 const columns = [
   ["name", "文件名"],
+  ["task_type", "类型"],
   ["status", "状态"],
   ["stage", "处理阶段"],
   ["pipeline", "流水线"],
-  ["model", "识别模型"],
+  ["model", "模型"],
   ["language", "源语言"],
   ["device", "设备"],
   ["priority", "优先级"],
@@ -632,17 +714,26 @@ function Info({
       <dl>
         {Object.entries({
           "任务 ID": t.id,
+          任务类型: text(t.task_type),
+          ...(t.source_task_id && { "来源任务 ID": t.source_task_id }),
           客户端标识: q.client_id || "—",
-          输入: q.input.path || t.input_name + "（上传）",
+          输入: t.input_name,
           执行次数: t.attempt,
-          引擎: e.pipeline + " / " + e.model,
-          设备: e.device + " · " + e.threads + " 线程",
+          ...(t.task_type === "transcribe" && {
+            引擎: e.pipeline + " / " + e.model,
+            设备: e.device + " · " + e.threads + " 线程",
+          }),
+          ...(q.translation.provider && {
+            翻译服务: q.translation.provider + " / " + q.translation.model,
+          }),
           输出:
-            (q.translation.enabled
-              ? "原文 + 中文"
-              : q.task_type === "direct-to-english"
-                ? "直接转英文"
-                : "原文") +
+            (t.task_type === "translate"
+              ? "中文"
+              : q.translation.enabled
+                ? "原文 + 中文"
+                : e.direct_to_english
+                  ? "直接转英文"
+                  : "原文") +
             " · " +
             q.output.format,
           开始时间: when(t.started_at),
@@ -651,7 +742,7 @@ function Info({
         }).map(([k, v]) => (
           <div key={k}>
             <dt>{k}</dt>
-            <dd>{v}</dd>
+            <dd>{String(v)}</dd>
           </div>
         ))}
       </dl>
@@ -679,6 +770,8 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
     [list, rows] = useState<Dict>({ items: [], total: 0 }),
     [id, select] = useState(""),
     [detail, setDetail] = useState<Dict>(),
+    [kind, setKind] = useState(""),
+    [source, setSource] = useState<Dict>(),
     [filter, filterBy] = useState(""),
     [term, type] = useState(""),
     [search, query] = useState(""),
@@ -692,6 +785,22 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
     [err, error] = useState(""),
     [failure, fail] = useState(""),
     [collapsed, collapse] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  async function saveSettings(body: Dict) {
+    pending(true);
+    try {
+      const saved = await api("admin/settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      configure(saved);
+      reload();
+      return saved;
+    } finally {
+      pending(false);
+    }
+  }
   const size = 50;
   const reload = () => refresh((v) => v + 1);
   const task = detail?.id === id ? detail : undefined;
@@ -716,12 +825,13 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
           search,
           sort,
           descending: String(desc),
+          ...(kind && { task_type: kind }),
           ...(filter && { status: filter }),
         });
         const [s, l, c, a] = await Promise.all([
           api("status"),
           api("tasks?" + params),
-          api("settings"),
+          api("admin/settings"),
           api("capabilities"),
         ]);
         if (!live) return;
@@ -743,7 +853,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
       live = false;
       clearTimeout(timer);
     };
-  }, [filter, search, page, sort, desc, tick, id]);
+  }, [kind, filter, search, page, sort, desc, tick, id]);
   useEffect(() => {
     if (!id) {
       setDetail(undefined);
@@ -771,6 +881,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
   }, [id, tick]);
   function show(name: string) {
     error("");
+    setSource(name === "追加翻译" ? task : undefined);
     open(name);
   }
   function choose(key: string) {
@@ -781,6 +892,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
   function submitted(key: string) {
     show("");
     filterBy("");
+    setKind("");
     type("");
     query("");
     offset(0);
@@ -856,12 +968,20 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
           <Icon name="plus" />
           提交任务
         </button>
+        <button
+          disabled={!task?.can_translate}
+          title="选中有可用非中文原文字幕的已结束转写任务"
+          onClick={() => show("追加翻译")}
+        >
+          追加翻译
+        </button>
         <i />
         <button
           disabled={
             !task ||
             terminal(task) ||
-            ["canceling", "finalizing"].includes(task.status)
+            task.status === "canceling" ||
+            ["validating", "finalizing"].includes(task.stage)
           }
           onClick={() => show("取消任务")}
         >
@@ -916,6 +1036,25 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
       )}
       <div className="layout">
         <aside>
+          <h2>任务类型</h2>
+          {["", "transcribe", "translate"].map((k) => (
+            <button
+              key={k}
+              className={kind === k ? "chosen" : ""}
+              aria-pressed={kind === k}
+              onClick={() => {
+                setKind(k);
+                offset(0);
+                select("");
+                error("");
+              }}
+            >
+              <Icon name="list" />
+              {k ? text(k) + "任务" : "全部任务"}
+              <span className="spacer" />
+              <small>{k ? status?.by_type[k] || 0 : total}</small>
+            </button>
+          ))}
           <h2>任务状态</h2>
           {["", ...states].map((s) => (
             <button
@@ -930,7 +1069,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
               }}
             >
               {s ? <span className={"dot " + s} /> : <Icon name="list" />}
-              {s ? text(s) : "全部任务"}
+              {s ? text(s) : "全部状态"}
               <span className="spacer" />
               <small>{s ? counts[s] || 0 : total}</small>
             </button>
@@ -993,6 +1132,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
                     }}
                   >
                     <td title={t.input_name}>{t.input_name}</td>
+                    <td>{text(t.task_type)}</td>
                     <td>
                       <Badge t={t} />
                       {(t.error || t.warnings.length > 0) && (
@@ -1009,10 +1149,14 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
                       )}
                     </td>
                     <td title={progress(t)}>{progress(t)}</td>
-                    <td>{t.effective.pipeline}</td>
-                    <td title={t.effective.model}>{t.effective.model}</td>
+                    <td>{t.effective.pipeline ?? "—"}</td>
+                    <td
+                      title={t.effective.model ?? t.request.translation.model}
+                    >
+                      {t.effective.model ?? t.request.translation.model}
+                    </td>
                     <td>{text(t.effective.language)}</td>
-                    <td>{t.effective.device}</td>
+                    <td>{t.effective.device ?? "—"}</td>
                     <td>{t.priority}</td>
                     <td>{when(t.created_at)}</td>
                   </tr>
@@ -1023,7 +1167,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
               <div className="empty">
                 {!status ? (
                   "正在读取任务…"
-                ) : filter || search ? (
+                ) : filter || kind || search ? (
                   "没有匹配的任务"
                 ) : (
                   <>
@@ -1102,6 +1246,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
               <span key={k}>
                 {k === "translation" ? "翻译" : k.toUpperCase()}{" "}
                 {status.active[k] || 0}/{status.limits[k]}
+                {status.waiting[k] > 0 && " · 等待 " + status.waiting[k]}
               </span>
             ))}
             <span className="wide">
@@ -1114,16 +1259,33 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
         )}
       </footer>
       {modal && (
-        <Modal title={modal} close={() => show("")} busy={busy}>
-          {modal === "提交任务" ? (
+        <Modal
+          title={modal}
+          close={() => {
+            if (!dirty || confirm("放弃尚未保存的服务配置？")) {
+              setDirty(false);
+              show("");
+            }
+          }}
+          busy={busy}
+        >
+          {modal === "提交任务" || modal === "追加翻译" ? (
             <Submit
+              source={source}
               caps={caps!}
               settings={settings!}
               done={submitted}
               pending={pending}
             />
           ) : modal === "服务设置" ? (
-            <Options caps={caps!} settings={settings!} access={access} />
+            <Options
+              save={saveSettings}
+              dirty={setDirty}
+              busy={busy}
+              caps={caps!}
+              settings={settings!}
+              access={access}
+            />
           ) : (
             <>
               <p>
@@ -1131,7 +1293,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
               </p>
               <p>
                 {modal === "清理任务"
-                  ? "将永久移除任务记录、上传副本和所有字幕。服务端原始媒体不受影响。"
+                  ? "将永久移除任务记录、上传副本和所有字幕。本地文件不受影响。"
                   : modal === "取消任务"
                     ? "确认停止该任务？取消后如需再次处理，请重新提交。"
                     : modal === "重试翻译"
