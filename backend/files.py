@@ -5,7 +5,7 @@ import shutil
 import uuid
 from pathlib import Path
 
-from .schema import require
+from .schema import LANGUAGE_CODES, require
 
 AUDIO = set(".wav .mp3 .flac .aac .m4a .m4b .ogg .opus .wma".split())
 VIDEO = set(
@@ -85,18 +85,19 @@ def publish(t, root, p, role, partial=False):
     tmp = directory / (uid + ".tmp")
     shutil.copyfile(p, tmp)
     tmp.replace(target)
-    language = (
-        "zh"
-        if role == "translation"
-        else (
-            "en" if t["effective"]["direct_to_english"] else t["effective"]["language"]
+    if role == "translation":
+        language = LANGUAGE_CODES[t["request"]["translation"]["target"]]
+    else:
+        language = (
+            "en"
+            if t["effective"]["direct_to_english"]
+            else LANGUAGE_CODES[t["effective"]["language"]]
         )
-    )
     a = dict(
         id=uid,
         role=role,
         language=language,
-        name=role + p.suffix,
+        name=f"{role}.{language}{p.suffix}",
         format=p.suffix[1:],
         size=target.stat().st_size,
         partial=partial,

@@ -1,3 +1,4 @@
+import { useSettingsNotice } from "./useSettingsNotice";
 import { Icon } from "./icon";
 import { useState, useEffect, useRef } from "react";
 
@@ -118,16 +119,20 @@ export function AccessSettings({
   const [action, select] = useState<Action>();
   const keyField = useRef<HTMLInputElement>(null);
   const [secret, show] = useState("");
-  const [message, notify] = useState("");
-  const [problem, error] = useState("");
+  const {
+    message,
+    error: problem,
+    clear,
+    report: notify,
+    fail: error,
+  } = useSettingsNotice();
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     show("");
   }, [access.suffix]);
   function choose(a?: Action) {
     select(a);
-    notify("");
-    error("");
+    clear();
     show("");
   }
   async function submit(e: React.FormEvent<HTMLFormElement>) {
@@ -141,7 +146,7 @@ export function AccessSettings({
       error("请填写两次相同的非空密码");
       return;
     }
-    error("");
+    clear();
     setBusy(true);
     try {
       await auth(

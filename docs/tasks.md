@@ -2,7 +2,7 @@
 
 | POST 接口 | 输入 | 返回的 task_type |
 |---|---|---|
-| /api/v1/transcribe | 单个音视频文件，可附带中文翻译 | transcribe |
+| /api/v1/transcribe | 单个音视频文件，可附带字幕翻译 | transcribe |
 | /api/v1/translate | 单个字幕文件 | translate |
 | /api/v1/tasks/{id}/translate | 已结束转写任务的原文字幕 | translate |
 
@@ -19,7 +19,7 @@ if [[ -n "${HEADLESS_API_KEY:-}" ]]; then
   auth=(-H "Authorization: Bearer $HEADLESS_API_KEY")
 fi
 curl -fsS "${auth[@]}" "$API/status" | jq '{limits,active}'
-curl -fsS "${auth[@]}" "$API/capabilities" | jq '{max_upload_mb,devices,pipelines,providers}'
+curl -fsS "${auth[@]}" "$API/capabilities" | jq '{max_upload_mb,devices,pipelines,providers,translation_sources,translation_targets,translation_defaults}'
 ```
 
 每次新提交先生成一个幂等键。网络超时后重发相同请求时，继续使用原键。若重新执行了生成键的命令，服务可能创建第二项任务。
@@ -76,11 +76,11 @@ id=$(jq -er '.id' <<<"$result")
 
 | 字段 | 省略时和显式设置的行为 |
 |---|---|
-| engine.direct_to_english | 仅接受 JSON 布尔值。默认 false 生成源语言字幕。true 请求识别引擎直接输出英文，产物仍叫 original，语言为 en，不额外保留源语言字幕。与同一请求的中文翻译互斥。Qwen 仅支持 false。模型本身也需支持英译 |
+| engine.direct_to_english | 仅接受 JSON 布尔值。默认 false 生成源语言字幕。true 请求识别引擎直接输出英文，产物仍叫 original，语言为 en，不额外保留源语言字幕。与同一请求的字幕翻译互斥。Qwen 仅支持 false。模型本身也需支持英译 |
 | priority | 整数 -100 到 100，默认 0。数值大的先排，同优先级按排队时间、创建顺序。不会打断已运行任务 |
 | client_id | 最多 128 字符，可用来关联业务记录、搜索任务，允许重复，不承担去重或权限隔离 |
 | engine | 省略时采用服务默认值。显式选项优先，然后是服务注入的默认值，剩余由上游处理。具体结果看 effective 和 effective.options |
-| translation | 默认关闭。仅对非中文的 transcribe 任务开放，另外生成中文文件 |
+| translation | 默认关闭。转写请求设 enabled=true 时保留原文并生成一份译文 |
 | output.format | srt、vtt、both。默认配置 srt。引擎先生成 SRT，按需转换 VTT。both 是两种文件格式，语言由其他选项控制 |
 | output.signature | 默认 true。false 传递 --no-signature 给上游，不会过滤一般字幕内容 |
 
@@ -112,47 +112,76 @@ id=$(jq -er '.id' <<<"$result")
 curl -fsS "${auth[@]}" "$API/capabilities" | jq '.pipelines.balanced'
 ```
 
-### 同时生成中文
+### 字幕翻译
 
-先查询 `GET /api/v1/capabilities` 的 providers。若为 {}，提交启用翻译的请求会返回 422，整个任务不会入队。管理员配置好供应商后，将下面的 translation 放入请求，provider 替换为返回的配置名。
+管理员配置默认服务后，普通调用无需查询或回传模型和服务配置。下面四条命令按需选用。追加翻译时将 source_id 设为已完成的转写任务 ID。
+
+```bash
+curl -fsS "${auth[@]}" -F 'file=@./example.mp4' "$API/transcribe"
+curl -fsS "${auth[@]}" -F 'file=@./example.mp4' -F 'request={"translation":{"enabled":true}}' "$API/transcribe"
+curl -fsS "${auth[@]}" -F 'file=@./example.srt' "$API/translate"
+curl -fsS "${auth[@]}" -X POST "$API/tasks/$source_id/translate"
+```
+
+每个任务可选择一种翻译目标。GET /api/v1/capabilities 返回 translation_sources、translation_targets、translation_defaults 和 providers。translation_presets 是离线候选，实际可选服务和许可模型以 providers 为准。没有可用服务时，要求翻译的请求返回 422，整个任务不会入队。
+
+例如上传字幕时只想改成法语，可传 `request={"translation":{"target":"french"}}`。以下是转写附带翻译时覆盖多项默认值的示例，provider、model 需要替换为实际获准的名称。
 
 ```json
 {
+  "engine": {"language":"japanese"},
   "translation": {
-    "enabled": true,
-    "provider": "my-provider",
-    "target": "chinese",
-    "tone": "contextual"
-  }
+    "enabled": true, "provider": "intranet", "model": "my-model",
+    "target": "french", "tone": "standard",
+    "movie_title": "示例", "names": "山田\n田中", "plot": "朋友重逢。",
+    "scene_threshold": 60, "max_batch_size": 30,
+    "temperature": 0.5, "top_p": 0.9
+  },
+  "output": {"format": "both"}
 }
 ```
 
-管理员指定默认翻译服务后可省略 provider。model 省略时，默认服务优先使用其默认模型，其他情况使用该服务许可列表首项。tone 省略时沿用管理员配置。/transcribe 只有明确提交 translation.enabled=true 才会翻译。仅支持目标 chinese。tone 可选 standard（默认）、contextual、pornify。启用后会将原文字幕发送给选定的翻译服务，调用方不能指定 URL 或供应商密钥。原文先发布，随后释放识别槽、等待翻译。both 加中文通常产出 original.srt、original.vtt、translation.srt、translation.vtt 四个独立文件。翻译失败时已完成的原文仍可能可用。译文不全会标记 partial，任务可能处于 failed。
+| translation 字段 | 行为 |
+|---|---|
+| enabled | 仅 /transcribe 接受，初始 false。独立翻译与追加翻译不能传此字段 |
+| target | 默认由管理员指定，初始 chinese。源语言和目标语言必须不同 |
+| provider、model | 各自独立可选。省略服务使用默认服务，省略模型使用选中服务的 default_model。指定模型须在该服务的 models 列表中。任务不能传入地址或密钥 |
+| tone | standard（初始默认值）、contextual 或 pornify |
+| movie_title、names、plot | 可选，最大长度分别为 512、4096、8192 字符。人名可换行。随任务记录保存，和字幕一起发送至所选供应商 |
+| scene_threshold | 按字幕间隔划分场景，1–300 秒，初始 60 |
+| max_batch_size | 每批最多 1–100 条，初始 30。上游可能按模型上下文容量进一步减小 |
+| temperature、top_p | 分别为 0–2、0–1。省略或 null 使用服务默认值，默认值为空时由上游或供应商决定。实际支持取决于模型 |
+
+任务参数优先于管理员默认值，提交时把解析后的选项写入任务 request。失败重试沿用这些值。切换默认服务只影响新任务。排队任务在翻译前会重新校验原服务。原服务不可用、类型或地址发生改变，或任务指定的模型不再获许可时，任务以 translation_config_changed 失败，不会自动切换供应商。限频、重试次数和密钥使用翻译开始时的配置，其他许可模型的增删和排序不影响任务。参数中的影片信息对能读取该任务的调用方可见。
+
+支持的源语言为 japanese、korean、chinese、english。目标语言和文件名代码分别为 english/en、chinese/zh、indonesian/id、portuguese/pt、spanish/es、french/fr、italian/it、thai/th、korean/ko。
+
+新产物的 language 使用两字母代码，名称为 `original.<语言>.<格式>` 或 `translation.<语言>.<格式>`。上述例子产生 original.ja.srt、original.ja.vtt、translation.fr.srt、translation.fr.vtt。原文先发布，随后释放识别槽并等待翻译。翻译失败时仍可下载已发布的原文，部分译文标记 partial。请使用返回的产物 ID 下载，已有任务的文件名不会改写。
 
 ## 4. 独立翻译与追加翻译
 
-两种方式都会创建独立任务，只占翻译槽，只发布中文产物。提交前请确认供应商，原文字幕将发送给该服务。可选参数有 priority、client_id、translation（provider、model、target、tone）和 output.format。服务和模型的默认规则同上。无需填写 enabled，不能传入 engine 或 output.signature。
+两种方式都会创建独立任务，只占翻译槽，只发布译文。共用上述 translation 参数，不能传 translation.enabled、engine 或 output.signature。允许同时指定 priority、client_id 和 output.format。
 
-上传字幕使用与音视频相同的表单结构。支持 UTF-8 编码的 .srt 和 .vtt，服务将时间轴和正文整理为内部 SRT，样式和定位信息不保证保留。language 是字幕源语言，支持 japanese、english、korean，省略时使用服务默认语言。默认语言为中文时须显式指定非中文源语言。
+上传字幕使用与音视频相同的表单结构。支持 UTF-8 编码的 .srt 和 .vtt，服务将时间轴和正文整理为内部 SRT，样式和定位信息不保证保留。language 是字幕源语言，省略时使用管理员配置的 translation.default_source，初始为 japanese。
 
 ```bash
 result=$(curl -fsS "${auth[@]}" -F 'file=@./example.vtt' \
-  -F 'request={"language":"japanese","output":{"format":"both"}}' "$API/translate")
+  -F 'request={"language":"chinese","translation":{"target":"korean"},"output":{"format":"both"}}' "$API/translate")
 id=$(jq -er '.id' <<<"$result")
 ```
 
-追加翻译时检查来源详情中的 can_translate。已结束的转写任务须保留非中文原文，即使只发布了 VTT 也能使用内部 SRT。源语言自动取自原文，直接英译的结果按英语处理。请求体可省略，也可直接提交 JSON 对象。新任务记录 source_task_id，复制原文后独立运行。删除来源任务不影响副本，重试仍受副本保留期限限制。
+追加翻译时检查来源详情中的 can_translate。已结束的转写任务须保留原文，即使只发布了 VTT 也能使用内部 SRT。源语言自动取自原文，直接英译的结果按英语处理。请求体可省略，也可直接提交 JSON 对象。新任务记录 source_task_id，复制原文后独立运行。删除来源任务不影响副本，重试仍受副本保留期限限制。
 
 ```bash
 source_id=替换为转写任务ID
 result=$(curl -fsS "${auth[@]}" -H 'Content-Type: application/json' \
-  -d '{"priority":5,"translation":{"tone":"contextual"}}' "$API/tasks/$source_id/translate")
+  -d '{"priority":5,"translation":{"target":"french","tone":"contextual"}}' "$API/tasks/$source_id/translate")
 id=$(jq -er '.id' <<<"$result")
 ```
 
 ## 5. 重发、查询与下载
 
-GET /tasks?task_type=translate&status=queued 可组合筛选。GET /status 中 counts 按状态计数，by_type 按任务类型计数，waiting、active、limits 分别表示各类槽位的等待数、占用数和上限，缺省计数为零。转写附带中文翻译只算一项转写任务，等待翻译时 status 为 queued、stage 为 waiting_translation。
+GET /tasks?task_type=translate&status=queued 可组合筛选。GET /status 中 counts 按状态计数，by_type 按任务类型计数，waiting、active、limits 分别表示各类槽位的等待数、占用数和上限，缺省计数为零。转写附带字幕翻译只算一项转写任务，等待翻译时 status 为 queued、stage 为 waiting_translation。
 
 - Idempotency-Key 为可选请求头，长度 1–200。服务按校验后的请求对象计算摘要。摘要区分提交入口。上传时还包含文件内容和小写扩展名，追加翻译时包含来源任务 ID。同键同请求返回原任务，仍是 202，即使它已经完成或失败。不同参数可能导致 409，包括显式指定某些默认值。删除任务后键释放。
 - 未传键时重复提交会创建新任务。不要用同一键给多个文件提交。失败后想再跑一次，应调用 retry 或使用新键提交修改后的请求。

@@ -4,11 +4,12 @@ import os
 import shutil
 import subprocess
 
-from .schema import require
+from .catalog import PRESETS
+from .schema import LANGUAGE_CODES, SOURCES, TARGETS, require
 
 VERSION = "1.10.3"
 MODES = ["balanced", "fast", "faster", "fidelity", "transformers", "qwen"]
-LANG = {"japanese": "ja", "korean": "ko", "chinese": "zh", "english": "en"}
+LANG = {lang: LANGUAGE_CODES[lang] for lang in SOURCES}
 SENS = ["aggressive", "balanced", "conservative"]
 SCENE = ["semantic", "silero", "auditok"]
 SEG = ["none", "silero", "silero-v4.0", "ten", "firered-vad"]
@@ -96,7 +97,17 @@ def validate_option(name, value, params):
 
 
 def provider_ref(p):
-    return hashlib.sha256(p.model_dump_json().encode()).hexdigest()
+    # A queued translation pins its destination. Model permission is checked live.
+    return hashlib.sha256(
+        p.model_dump_json(include={"type", "endpoint"}).encode()
+    ).hexdigest()
+
+
+def config_ref(p):
+    # ASR model registrations and pre-0.5.1 translations used this full hash.
+    return hashlib.sha256(
+        p.model_dump_json(exclude={"default_model"}).encode()
+    ).hexdigest()
 
 
 def key(p):
@@ -225,9 +236,9 @@ print(json.dumps([torch.cuda.is_available(),[x for x in ['whisperjav','faster_wh
             )
         tr = self.cfg.translation
         providers = {
-            k: dict(type=p.type, models=p.models)
+            k: dict(type=p.type, models=p.models, default_model=p.default_model)
             for k, p in tr.providers.items()
-            if tr.enabled and usable(p) and "PySubtrans" in self.modules
+            if usable(p) and "PySubtrans" in self.modules
         }
         return dict(
             version=VERSION,
@@ -235,6 +246,10 @@ print(json.dumps([torch.cuda.is_available(),[x for x in ['whisperjav','faster_wh
             languages=list(LANG),
             pipelines=pipes,
             providers=providers,
+            translation_presets=PRESETS,
+            translation_sources=SOURCES,
+            translation_targets=TARGETS,
+            translation_defaults=tr.model_dump(exclude={"providers"}),
             formats=["srt", "vtt", "both"],
             task_types=["transcribe", "translate"],
             subtitle_extensions=[".srt", ".vtt"],
@@ -351,7 +366,7 @@ print(json.dumps([torch.cuda.is_available(),[x for x in ['whisperjav','faster_wh
             )
         ref = None
         if q.translation.enabled:
-            require(not direct, "直接英译与中文翻译互斥")
+            require(not direct, "直接英译与附带字幕翻译互斥")
             ref = self.translation_options(q.translation, lang)
         q.output.format = q.output.format or defaults.output_format
         require(q.output.format in caps["formats"], "格式无效")
@@ -362,7 +377,7 @@ print(json.dumps([torch.cuda.is_available(),[x for x in ['whisperjav','faster_wh
             device=device,
             model=model,
             version=v["version"],
-            model_ref=provider_ref(self.cfg.models[model]),
+            model_ref=config_ref(self.cfg.models[model]),
             engine_version=VERSION,
             options=e,
             threads=c.execution.cpu_threads_per_task,
@@ -371,16 +386,20 @@ print(json.dumps([torch.cuda.is_available(),[x for x in ['whisperjav','faster_wh
 
     def translation_options(self, t, lang):
         c = self.cfg.translation
-        require(lang in LANG and lang != "chinese", "中文翻译需要非中文原文")
+        t.target = t.target or c.default_target
+        require(lang in SOURCES and lang != t.target, "字幕源语言与目标语言必须不同")
+        for field in ("scene_threshold", "max_batch_size", "temperature", "top_p"):
+            if getattr(t, field) is None:
+                setattr(t, field, getattr(c, field))
         t.provider = t.provider or c.default_provider
+        require(t.provider, "请先在服务设置中启用翻译服务")
         t.tone = t.tone or c.tone
         p = c.providers.get(t.provider)
         require(
-            c.enabled and p and usable(p) and "PySubtrans" in self.modules,
+            p and usable(p) and "PySubtrans" in self.modules,
             "翻译未启用或配置不可用",
         )
-        preferred = c.default_model if t.provider == c.default_provider else None
-        t.model = t.model or preferred or p.models[0]
+        t.model = t.model or p.default_model
         require(t.model in p.models, "翻译模型未许可")
         return provider_ref(p)
 

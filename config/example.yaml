@@ -35,7 +35,12 @@ models:
   kotoba-v2.2: {path: kotoba, pipelines: [transformers], languages: [japanese]}
   qwen3-asr-1.7B: {path: qwen, pipelines: [qwen]}
 translation:
-  enabled: false
+  default_source: japanese
+  default_target: chinese
+  scene_threshold: 60
+  max_batch_size: 30
+  temperature: null
+  top_p: null
   providers: {}
 retention:
   uploads_days: 7

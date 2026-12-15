@@ -1,3 +1,4 @@
+import { languageNames, TranslationTuning } from "./translation";
 import { Icon } from "./icon";
 import { ServiceEditor } from "./service";
 import { AccessSettings, Login, useAccess } from "./access";
@@ -27,11 +28,8 @@ const labels: Dict = {
   completed: "处理完成",
   waiting_translation: "等待翻译",
   interrupted: "服务中断",
-  japanese: "日语",
-  english: "英语",
-  chinese: "中文",
-  korean: "韩语",
   native: "原文",
+  ...languageNames,
   aggressive: "积极",
   conservative: "保守",
   semantic: "语义",
@@ -152,9 +150,9 @@ function Submit({
         ? settings.translation.default_provider
         : "",
     ),
-    [tm, setTm] = useState(
-      provider ? settings.translation.default_model || "" : "",
-    ),
+    [tm, setTm] = useState(""),
+    [target, setTarget] = useState(settings.translation.default_target),
+    [tuning, setTuning] = useState<Dict>({}),
     [tone, setTone] = useState(settings.translation.tone),
     [extra, setExtra] = useState<Dict>({}),
     [busy, setBusy] = useState(false),
@@ -165,47 +163,66 @@ function Submit({
       (k) =>
         pipe.models[k].available && pipe.models[k].languages.includes(lang),
     );
-  const zh = subtitle || out === "原文 + 中文";
+  const defaultModel =
+    mode === settings.defaults.pipeline &&
+    lang === settings.defaults.language &&
+    settings.defaults.model
+      ? settings.defaults.model
+      : mode === "balanced" && lang === "japanese"
+        ? settings.defaults.balanced.japanese_model || models[0] || "无"
+        : models[0] || "无";
+  const translating = subtitle || out === "原文 + 译文";
+  const sourceLang = source
+    ? source.effective.direct_to_english
+      ? "english"
+      : source.effective.language
+    : lang;
+  const targetLang = target === sourceLang ? "" : target;
   async function send(ev: React.FormEvent<HTMLFormElement>) {
     ev.preventDefault();
     setBusy(true);
     pending(true);
     setErr("");
     const f = new FormData(ev.currentTarget);
-    const opts = {
-      client_id: f.get("client_id") || undefined,
-      priority: Number(f.get("priority")),
-      ...(subtitle
-        ? source
-          ? {}
-          : { language: lang }
-        : {
-            engine: {
-              pipeline: mode,
-              language: lang,
-              device,
-              direct_to_english: out === "直接转英文",
-              ...(model && { model }),
-              ...extra,
-            },
-          }),
-      translation: zh
-        ? {
-            ...(!subtitle && { enabled: true }),
-            provider,
-            model: tm || undefined,
-            tone,
-          }
-        : { enabled: false },
-      output: {
-        format: fmt,
-        ...(!subtitle && { signature: f.has("signature") }),
-      },
-    };
+
+    const opts: Dict = {};
+    if (f.get("client_id")) opts.client_id = f.get("client_id");
+    if (Number(f.get("priority"))) opts.priority = Number(f.get("priority"));
+    const d = settings.defaults,
+      t = settings.translation;
+    if (subtitle) {
+      if (!source && lang !== t.default_source) opts.language = lang;
+    } else {
+      const engine: Dict = { ...extra };
+      if (mode !== d.pipeline) engine.pipeline = mode;
+      if (lang !== d.language) engine.language = lang;
+      if (device !== settings.execution.device) engine.device = device;
+      if (model) engine.model = model;
+      if (out === "直接转英文") engine.direct_to_english = true;
+      if (Object.keys(engine).length) opts.engine = engine;
+    }
+    if (translating) {
+      const tr: Dict = {};
+      if (!subtitle) tr.enabled = true;
+      if (provider !== t.default_provider) tr.provider = provider;
+      if (tm) tr.model = tm;
+      if (targetLang !== t.default_target) tr.target = targetLang;
+      if (tone !== t.tone) tr.tone = tone;
+      for (const [k, v] of Object.entries(tuning))
+        if (v !== undefined && v !== t[k]) tr[k] = v;
+      for (const k of ["movie_title", "names", "plot"])
+        if (f.get(k)) tr[k] = f.get(k);
+      if (Object.keys(tr).length) opts.translation = tr;
+    }
+    const output: Dict = {};
+    if (fmt !== d.output_format) output.format = fmt;
+    if (!subtitle && !f.has("signature")) output.signature = false;
+    if (Object.keys(output).length) opts.output = output;
+    const payload = Object.keys(opts).length ? JSON.stringify(opts) : undefined;
     const form = new FormData();
     if (!source) {
       form.set("file", f.get("file")!);
-      form.set("request", JSON.stringify(opts));
+      if (payload) form.set("request", payload);
     }
     const route = source
       ? "tasks/" + source.id + "/translate"
@@ -217,9 +234,9 @@ function Submit({
         method: "POST",
         headers: {
           "Idempotency-Key": idem.current,
-          ...(source && { "Content-Type": "application/json" }),
+          ...(source && payload && { "Content-Type": "application/json" }),
         },
-        body: source ? JSON.stringify(opts) : form,
+        body: source ? payload : form,
       });
       done(t.id);
     } catch (e) {
@@ -260,10 +277,12 @@ function Submit({
                   if (subtitle === !!i) return;
                   chooseSubtitle(!!i);
                   setLang(
-                    i && settings.defaults.language === "chinese"
-                      ? "japanese"
+                    i
+                      ? settings.translation.default_source
                       : settings.defaults.language,
                   );
+                  setTarget(settings.translation.default_target);
+                  setTuning({});
                   setOut("原文");
                   setExtra({});
                   setModel("");
@@ -305,17 +324,33 @@ function Submit({
       )}
       <h2>{subtitle ? "翻译与输出" : "识别与输出"}</h2>
       <div className="grid defaults">
-        {subtitle ? (
-          !source && (
-            <Select
-              title="字幕源语言"
-              options={caps.languages.filter((l: string) => l !== "chinese")}
-              value={lang}
-              change={setLang}
-            />
-          )
-        ) : (
-          <>
+        {!subtitle && (
+          <Select
+            title="目标字幕"
+            options={[
+              "原文",
+              ...(mode !== "qwen" ? ["直接转英文"] : []),
+              "原文 + 译文",
+            ]}
+            value={out}
+            change={setOut}
+          />
+        )}{" "}
+        <Select
+          title="字幕格式"
+          options={caps.formats}
+          value={fmt}
+          change={setFmt}
+        />
+      </div>
+      {!subtitle && (
+        <details>
+          <summary>
+            自定义转写参数 · {mode} · {text(lang)} · {model || defaultModel} ·{" "}
+            {device}
+          </summary>
+          <div className="grid">
+            {" "}
             <Select
               title="流水线"
               options={Object.keys(caps.pipelines)}
@@ -342,18 +377,7 @@ function Submit({
               options={models}
               value={model}
               change={setModel}
-              blank={
-                "默认 · " +
-                (mode === settings.defaults.pipeline &&
-                lang === settings.defaults.language &&
-                settings.defaults.model
-                  ? settings.defaults.model
-                  : mode === "balanced" && lang === "japanese"
-                    ? settings.defaults.balanced.japanese_model ||
-                      models[0] ||
-                      "无"
-                    : models[0] || "无")
-              }
+              blank={"默认 · " + defaultModel}
             />
             <Select
               title="设备"
@@ -361,66 +385,98 @@ function Submit({
               value={device}
               change={setDevice}
             />
-            <Select
-              title="目标字幕"
-              options={[
-                "原文",
-                ...(mode !== "qwen" ? ["直接转英文"] : []),
-                ...(lang !== "chinese" ? ["原文 + 中文"] : []),
-              ]}
-              value={out}
-              change={setOut}
-            />
-          </>
-        )}
-        <Select
-          title="字幕格式"
-          options={caps.formats}
-          value={fmt}
-          change={setFmt}
-        />
-      </div>
+          </div>
+        </details>
+      )}{" "}
       {!subtitle && (!pipe.available || !models.length) && (
         <p className="error">
           当前组合不可用 · {pipe.missing.join("、") || "没有匹配语言的权重"}
         </p>
       )}
-      {zh && (
+      {translating && (
         <>
           <p className="warn">
-            翻译会将原文字幕发送至所选服务。
+            原文字幕及填写的上下文将发送至所选翻译服务。
             {!Object.keys(caps.providers).length &&
               "管理员尚未启用可用的翻译服务。"}
           </p>
-          <div className="grid">
-            <Select
-              title="翻译服务"
-              value={provider}
-              options={Object.keys(caps.providers)}
-              blank="请选择"
-              change={(v) => {
-                setProvider(v);
-                setTm(
-                  v === settings.translation.default_provider
-                    ? settings.translation.default_model || ""
-                    : "",
-                );
-              }}
-            />
-            <Select
-              title="翻译模型"
-              value={tm}
-              options={caps.providers[provider]?.models || []}
-              blank="默认模型"
-              change={setTm}
-            />
-            <Select
-              title="风格"
-              value={tone}
-              options={["standard", "contextual", "pornify"]}
-              change={setTone}
-            />
-          </div>
+          {!targetLang && (
+            <p className="error">请展开自定义翻译参数，选择不同的目标语言。</p>
+          )}
+          <details>
+            <summary>
+              自定义翻译参数 · {text(sourceLang)} →{" "}
+              {text(targetLang) || "请选择"} · {provider || "未配置"} ·{" "}
+              {tm || caps.providers[provider]?.default_model} · {text(tone)}
+            </summary>
+            <div className="grid">
+              {subtitle && !source && (
+                <Select
+                  title="字幕源语言"
+                  options={caps.translation_sources}
+                  value={lang}
+                  change={setLang}
+                />
+              )}
+              <Select
+                title="目标语言"
+                options={caps.translation_targets.filter(
+                  (v: string) => v !== sourceLang,
+                )}
+                value={targetLang}
+                change={setTarget}
+                blank="请选择不同的目标语言"
+              />
+              <Select
+                title="翻译服务"
+                value={provider}
+                options={Object.keys(caps.providers)}
+                blank={provider ? undefined : "请选择"}
+                change={(v) => {
+                  setProvider(v);
+                  setTm("");
+                }}
+              />
+              <Select
+                title="翻译模型"
+                value={tm}
+                options={caps.providers[provider]?.models || []}
+                blank={
+                  "默认 · " + (caps.providers[provider]?.default_model ?? "无")
+                }
+                change={setTm}
+              />
+              <Select
+                title="风格"
+                value={tone}
+                options={["standard", "contextual", "pornify"]}
+                change={setTone}
+              />
+            </div>
+          </details>
+          <details className="film-context">
+            <summary>上下文信息（可选）</summary>
+            <p>仅用于当前任务，随任务记录保存。</p>
+            <label>
+              影片标题
+              <input name="movie_title" maxLength={512} />
+            </label>
+            <label>
+              人物名称
+              <textarea name="names" rows={2} maxLength={4096} />
+            </label>
+            <label>
+              剧情简介
+              <textarea name="plot" rows={3} maxLength={8192} />
+            </label>
+          </details>
+          <TranslationTuning
+            values={tuning}
+            defaults={settings.translation}
+            change={(key, value) =>
+              setTuning({ ...tuning, [key]: value ?? undefined })
+            }
+          />
         </>
       )}
       <details>
@@ -489,7 +545,7 @@ function Submit({
         disabled={
           busy ||
           (!subtitle && (!pipe.available || !models.length)) ||
-          (zh && !caps.providers[provider])
+          (translating && (!targetLang || !caps.providers[provider]))
         }
       >
         {busy ? "正在提交…" : "加入队列"}
@@ -499,6 +555,13 @@ function Submit({
 }
 function Badge({ t }: { t: Dict }) {
   return <span className={"badge " + t.status}>{text(t.status)}</span>;
+}
+function languages(t: Dict) {
+  const tr = t.request.translation;
+  return (
+    text(t.effective.language) +
+    (t.task_type === "translate" || tr.enabled ? " → " + text(tr.target) : "")
+  );
 }
 function progress(t: Dict) {
   return (
@@ -651,6 +714,14 @@ function Options({
       ) : null}
       <div hidden={tab !== "服务配置"}>
         <ServiceEditor
+          active={tab === "服务配置"}
+          providerAction={(action, body) =>
+            api("admin/translation/" + action, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(body),
+            })
+          }
           settings={settings}
           caps={caps}
           authenticated={access.access!.authenticated}
@@ -669,7 +740,7 @@ const columns = [
   ["stage", "处理阶段"],
   ["pipeline", "流水线"],
   ["model", "模型"],
-  ["language", "源语言"],
+  ["language", "语言"],
   ["device", "设备"],
   ["priority", "优先级"],
   ["created_at", "提交时间"],
@@ -732,6 +803,7 @@ function Info({
           ...(t.source_task_id && { "来源任务 ID": t.source_task_id }),
           客户端标识: q.client_id || "—",
           输入: t.input_name,
+          语言: languages(t),
           执行次数: t.attempt,
           ...(t.task_type === "transcribe" && {
             引擎: e.pipeline + " / " + e.model,
@@ -742,9 +814,9 @@ function Info({
           }),
           输出:
             (t.task_type === "translate"
-              ? "中文"
+              ? text(q.translation.target)
               : q.translation.enabled
-                ? "原文 + 中文"
+                ? "原文 + " + text(q.translation.target)
                 : e.direct_to_english
                   ? "直接转英文"
                   : "原文") +
@@ -997,7 +1069,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
         </button>
         <button
           disabled={!task?.can_translate}
-          title="选中有可用非中文原文字幕的已结束转写任务"
+          title="选中有可用原文字幕的已结束转写任务"
           onClick={() => show("追加翻译")}
         >
           <Icon name="translate" />
@@ -1191,7 +1263,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
                     >
                       {t.effective.model ?? t.request.translation.model}
                     </td>
-                    <td>{text(t.effective.language)}</td>
+                    <td title={languages(t)}>{languages(t)}</td>
                     <td>{t.effective.device ?? "—"}</td>
                     <td>{t.priority}</td>
                     <td>{when(t.created_at)}</td>

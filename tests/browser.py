@@ -72,7 +72,7 @@ with tempfile.TemporaryDirectory() as tmp:
             def fill(name):
                 page.get_by_label(name, exact=True).fill("test password")
 
-            def reveal():
+            def reveal(check_timeout=False):
                 click("显示 API Key")
                 value = page.get_by_label("API Key", exact=True).input_value()
                 field = page.locator(".keybox input")
@@ -80,7 +80,11 @@ with tempfile.TemporaryDirectory() as tmp:
                     "el => el.scrollWidth <= el.clientWidth && el.clientWidth < 450"
                 )
                 click("复制 API Key")
-                expect(page.get_by_text("已复制", exact=True)).to_be_visible()
+                copied = page.get_by_text("已复制", exact=True)
+                expect(copied).to_be_visible()
+                if check_timeout:
+                    expect(copied).to_have_count(0, timeout=7500)
+                    expect(field).to_be_visible()
                 page.set_viewport_size({"width": 375, "height": 800})
                 assert page.locator(".keybox").evaluate(
                     "el => el.scrollWidth <= el.clientWidth && el.offsetHeight < 40"
@@ -99,7 +103,7 @@ with tempfile.TemporaryDirectory() as tmp:
             fill("新 Web 密码")
             fill("确认 Web 密码")
             click("确认启用鉴权")
-            old = reveal()
+            old = reveal(check_timeout=True)
             click("关闭窗口")
             click("退出")
             expect(page.locator(".login h1")).to_have_text("WhisperJAV Headless")
@@ -128,24 +132,63 @@ with tempfile.TemporaryDirectory() as tmp:
             page.get_by_label("CPU 最大并发", exact=True).fill("3")
             click("转写默认值")
             page.get_by_label("默认字幕格式").select_option("both")
-            click("中文翻译")
+            click("字幕翻译")
+            page.get_by_label("默认目标语言").select_option("french")
+            page.locator(".editor .tuning summary").click()
+            page.get_by_label("每批最多字幕数", exact=True).fill("21")
+            expect(page.locator("details[data-provider]")).to_have_count(9)
+            deep = page.locator("details[data-provider=deepseek]")
+            deep.locator("> summary").click()
+            deep.get_by_label("启用此服务").check()
+            expect(page.get_by_label("默认翻译服务")).to_have_value("deepseek")
+            deep.get_by_label("启用此服务").uncheck()
             page.get_by_label("新服务名称").fill("local")
             click("添加服务")
-            page.get_by_label("服务地址").fill("http://localhost:9999/v1")
-            page.get_by_label("许可模型（逗号分隔）").fill("sample, other")
-            page.get_by_label("供应商密钥").fill("hidden")
-            page.get_by_label("启用此服务").check()
-            page.get_by_label("默认翻译服务").select_option("local")
-            page.get_by_label("允许任务使用中文翻译").check()
+            page.get_by_label("新服务名称").fill("local")
+            click("添加服务")
+            duplicate = page.get_by_text("请输入不重复的服务名称")
+            expect(duplicate).to_be_visible()
+            click("转写默认值")
+            expect(duplicate).to_have_count(0, timeout=1000)
+            click("字幕翻译")
+            expect(duplicate).to_have_count(0)
+            local = page.locator("details[data-provider=local]")
+            local.locator("> summary").click()
+            local.get_by_label("服务地址").fill("http://localhost:9999/v1")
+            local.get_by_label("默认模型").fill("sample")
+            local.locator("details summary").click()
+            local.get_by_label("额外许可模型（逗号分隔）").fill("other")
+            local.get_by_label("供应商密钥").fill("hidden")
+            local.get_by_label("启用此服务").check()
+            expect(page.get_by_label("默认翻译服务")).to_have_value("local")
             click("保存配置")
-            page.get_by_text("配置已保存并生效").wait_for()
+            saved = page.get_by_text("配置已保存并生效")
+            expect(saved).to_be_visible()
+            click("ASR 引擎选项")
+            click("服务配置")
+            expect(saved).to_have_count(0, timeout=1000)
             page.reload()
             page.get_by_text("CPU 0/3").wait_for()
             click("服务设置")
             click("服务配置")
             assert page.get_by_label("CPU 最大并发", exact=True).input_value() == "3"
-            click("中文翻译")
-            assert page.get_by_label("供应商密钥").input_value() == ""
+            click("字幕翻译")
+            assert page.get_by_label("默认目标语言").input_value() == "french"
+            expect(page.get_by_role("heading", name="模型供应商")).to_be_visible()
+            local.locator("> summary").click()
+            actions = local.locator(".buttons button")
+            expect(actions).to_have_text(["刷新模型", "测试连接", "移除配置"])
+            for width in (375, 1280):
+                page.set_viewport_size({"width": width, "height": 800})
+                assert actions.evaluate_all("""buttons => {
+                    const top = buttons[0].getBoundingClientRect().top;
+                    return buttons.every(b => b.getBoundingClientRect().top === top &&
+                        b.scrollWidth <= b.clientWidth);
+                }""")
+            # Playwright dismisses unhandled dialogs, so a confirmation would block the test.
+            local.get_by_text("测试连接").click()
+            page.get_by_text("local 测试成功", exact=False).wait_for()
+            assert local.get_by_label("供应商密钥").input_value() == ""
             assert page.get_by_label("默认翻译服务").input_value() == "local"
             click("访问控制")
             click("重新生成 API Key")
@@ -172,16 +215,38 @@ with tempfile.TemporaryDirectory() as tmp:
             page.locator("nav").get_by_text("提交任务").click()
             assert page.get_by_label("字幕格式").input_value() == "both"
             page.get_by_label("音频或视频").set_input_files(str(root / "demo.wav"))
+            page.evaluate("""() => {
+                const send = window.fetch;
+                window.fetch = (url, opts) => {
+                    if (opts?.body instanceof FormData) window.fields = [...opts.body.keys()];
+                    return send(url, opts);
+                };
+            }""")
             page.get_by_text("加入队列").click()
+            assert page.evaluate("window.fields") == ["file"]
             page.locator(".badge.succeeded").wait_for()
             with page.expect_download() as info:
-                page.get_by_text("original.srt", exact=False).click()
+                page.get_by_text("original.ja.srt", exact=False).click()
             assert "hello" in info.value.path().read_text()
             click("追加翻译")
+            page.get_by_text("自定义翻译参数", exact=False).click()
+            assert (
+                page.get_by_role("combobox", name="目标语言", exact=True).input_value()
+                == "french"
+            )
+            page.locator(".film-context summary").click()
+            page.get_by_label("影片标题").fill("Demo")
+            page.locator(".submit .tuning summary").click()
+            page.get_by_label("Temperature").fill("0")
             click("加入队列")
-            page.get_by_text("translation.srt", exact=False).wait_for()
+            page.get_by_text("translation.fr.srt", exact=False).wait_for()
             page.locator("nav").get_by_text("提交任务").click()
             click("字幕翻译")
+            page.get_by_text("自定义翻译参数", exact=False).click()
+            page.get_by_label("字幕源语言").select_option("chinese")
+            page.get_by_role("combobox", name="目标语言", exact=True).select_option(
+                "korean"
+            )
             page.get_by_label("字幕文件", exact=True).set_input_files(
                 {
                     "name": "notes.vtt",
@@ -191,6 +256,8 @@ with tempfile.TemporaryDirectory() as tmp:
             )
             click("加入队列")
             page.locator("tbody tr[aria-selected=true] .badge.succeeded").wait_for()
+            page.get_by_text("translation.ko.srt", exact=False).wait_for()
+            page.get_by_text("中文 → 韩语", exact=True).first.wait_for()
             page.locator("aside button").filter(has_text="翻译任务").click()
             expect(page.locator("tbody tr")).to_have_count(2)
             page.locator("aside button").filter(has_text="转写任务").click()
@@ -209,7 +276,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 click(title)
                 if title == "服务设置":
                     click("服务配置")
-                    for group in ["调度与存储", "转写默认值", "中文翻译"]:
+                    for group in ["调度与存储", "转写默认值", "字幕翻译"]:
                         click(group)
                         assert page.locator("dialog .content").evaluate(
                             "el=>el.scrollWidth<=el.clientWidth"

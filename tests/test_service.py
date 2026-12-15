@@ -72,7 +72,7 @@ def env(tmp_path, monkeypatch):
     (s.models_dir / "fire").mkdir()
     for file in ["cmvn.ark", "model.pth.tar"]:
         (s.models_dir / "fire" / file).touch()
-    c.translation.enabled = True
+    c.translation.default_provider = "demo"
     c.translation.providers["demo"] = Provider(
         type="custom",
         models=["A"],
@@ -275,6 +275,7 @@ def test_translation(client):
     t = wait(client, submit(client, q))
     assert t["error"] == "translation_incomplete" and t["translation_retry"]
     assert [a["partial"] for a in t["artifacts"]] == [False, False, True, True]
+    client.app.state.runtime.cfg.translation.providers["demo"].rate_limit = 17
     assert client.post(url + "/" + t["id"] + "/retry").status_code == 202
     t = wait(client, t)
     assert t["status"] == "succeeded" and t["attempt"] == 2
@@ -523,7 +524,8 @@ def test_saved_settings(env):
             models=["first", "second"],
             api_key="new-private-value",
         )
-        tr.update(default_provider="cloud", default_model="second", tone="contextual")
+        tr["providers"]["cloud"]["default_model"] = "second"
+        tr.update(default_provider="cloud", tone="contextual")
         response = c.put(admin, json=form)
         assert response.status_code == 200, response.text
         assert c.put(admin, json=form).status_code == 409
@@ -567,6 +569,10 @@ def test_saved_settings(env):
 def test_settings_validation(client):
     original = client.get(admin).json()
     for group, field, value in [
+        ("translation", "default_target", "japanese"),
+        ("translation", "default_source", "chinese"),
+        ("translation", "max_batch_size", 101),
+        ("translation", "temperature", -1),
         ("execution", "max_cpu_tasks", 0),
         ("execution", "device", "cuda"),
         ("defaults", "pipeline", "unknown"),
@@ -729,7 +735,10 @@ def test_subtitles(client, env):
     assert client.post(url + "/" + t["id"] + "/retry").status_code == 202
     t = wait(client, t)
     assert t["status"] == "succeeded" and t["attempt"] == 2
-    assert [a["name"] for a in t["artifacts"]] == ["translation.srt", "translation.vtt"]
+    assert [a["name"] for a in t["artifacts"]] == [
+        "translation.zh.srt",
+        "translation.zh.vtt",
+    ]
     assert not t["can_translate"]
     for data, name in [
         (b"invalid", "demo.srt"),
@@ -806,3 +815,354 @@ def test_shared_queue(client):
     assert client.post(url + "/" + b["id"] + "/cancel").status_code == 200
     client.post(url + "/" + a["id"] + "/cancel")
     assert wait(client, combo)["started_at"] == info["started_at"]
+
+
+def test_translation_defaults_and_languages(client, env):
+    rt = client.app.state.runtime
+    rt.limits["translation"] = 0
+    form = client.get(admin).json()
+    tr = form["translation"]
+    tr.update(
+        default_provider="demo",
+        default_source="chinese",
+        default_target="french",
+        scene_threshold=25,
+        max_batch_size=12,
+        temperature=0.7,
+        top_p=0.8,
+    )
+    tr["providers"]["demo"].update(rate_limit=17, max_retries=2)
+    assert client.put(admin, json=form).status_code == 200
+    rt.limits["translation"] = 0
+    caps = client.get(API + "/capabilities").json()
+    assert (
+        len(caps["translation_targets"]) == 9
+        and "chinese" in caps["translation_sources"]
+    )
+    assert "providers" not in caps["translation_defaults"]
+    t = translate_file(
+        client,
+        options={
+            "translation": {
+                "movie_title": "Movie",
+                "names": "Alice\nBob",
+                "plot": "Story",
+                "temperature": 0,
+                "top_p": 0,
+            }
+        },
+    ).json()
+    assert t["effective"]["language"] == "chinese"
+    q = t["request"]["translation"]
+    assert (
+        q["target"] == "french"
+        and q["scene_threshold"] == 25
+        and q["max_batch_size"] == 12
+    )
+    assert q["temperature"] == q["top_p"] == 0
+    params = rt.translation_params(q, env[0].translation.providers["demo"], "chinese")
+    assert (
+        params["target_lang"] == "french"
+        and params["max_retries"] == 2
+        and params["rate_limit"] == 17
+    )
+    assert (
+        "Alice\nBob" in params["extra_context"] and "Story" in params["extra_context"]
+    )
+    form = client.get(admin).json()
+    form["translation"].update(default_target="korean", max_batch_size=15)
+    assert client.put(admin, json=form).status_code == 200
+    rt.limits["translation"] = 0
+    assert client.get(url + "/" + t["id"]).json()["request"]["translation"] == q
+    for field, value in [
+        ("target", "japanese"),
+        ("target", "chinese"),
+        ("max_retries", 2),
+        ("rate_limit", 5),
+        ("temperature", 2.1),
+        ("top_p", -1),
+        ("scene_threshold", 301),
+        ("max_batch_size", 0),
+        ("names", "x" * 4097),
+    ]:
+        assert (
+            translate_file(client, options={"translation": {field: value}}).status_code
+            == 422
+        )
+    assert (
+        translate_file(client, options={}).json()["request"]["translation"]["target"]
+        == "korean"
+    )
+
+
+def test_multilingual_append_and_combined(client, env):
+    env[0].translation.default_provider = "demo"
+    t = wait(
+        client,
+        submit(
+            client,
+            {
+                "engine": {"language": "chinese", "model": "small"},
+                "translation": {"enabled": True, "target": "spanish"},
+            },
+        ),
+    )
+    assert t["can_translate"]
+    assert [a["name"] for a in t["artifacts"]] == [
+        "original.zh.srt",
+        "translation.es.srt",
+    ]
+    link = url + "/" + t["id"] + "/translate"
+    assert (
+        client.post(link, json={"translation": {"target": "chinese"}}).status_code
+        == 422
+    )
+    for target, code in [("korean", "ko"), ("portuguese", "pt")]:
+        r = client.post(link, json={"translation": {"target": target}})
+        assert r.status_code == 202, r.text
+        child = wait(client, r.json())
+        assert child["effective"]["language"] == "chinese"
+        assert child["artifacts"][0]["language"] == code
+
+
+def test_translation_probe(client):
+    path = API + "/admin/translation/test"
+    assert (
+        client.post(path, json={"provider": "demo", "model": "other"}).status_code
+        == 422
+    )
+    assert client.post(path, json={"provider": "demo"}).json() == {
+        "success": True,
+        "model": "A",
+    }
+    assert client.get(url).json()["total"] == 0
+    client.post(auth + "enable", json={"password": "admin-password"})
+    token = client.post(API + "/auth/reveal", json={}).json()["api_key"]
+    assert (
+        client.post(
+            path,
+            json={"provider": "demo"},
+            headers={"Authorization": "Bearer " + token},
+        ).status_code
+        == 403
+    )
+
+
+@pytest.mark.parametrize(
+    "target,code",
+    [
+        ("english", "en"),
+        ("chinese", "zh"),
+        ("indonesian", "id"),
+        ("portuguese", "pt"),
+        ("spanish", "es"),
+        ("french", "fr"),
+        ("italian", "it"),
+        ("thai", "th"),
+        ("korean", "ko"),
+    ],
+)
+def test_translation_artifact_language(client, env, target, code):
+    env[0].translation.providers["demo"].models = ["sample"]
+    env[0].translation.providers["demo"].default_model = "sample"
+    response = translate_file(
+        client, options={"translation": {"provider": "demo", "target": target}}
+    )
+    assert response.status_code == 202
+    task = wait(client, response.json())
+    assert task["status"] == "succeeded"
+    (artifact,) = task["artifacts"]
+    assert artifact["language"] == code
+    assert artifact["name"] == f"translation.{code}.srt"
+
+
+def test_server_owned_defaults(client):
+    rt = client.app.state.runtime
+    form = client.get(admin).json()
+    tr = form["translation"]
+    assert "enabled" not in tr and "default_model" not in tr
+    tr.update(default_provider=None, providers={})
+    saved = client.put(admin, json=form).json()
+    upload = {"file": ("test.srt", subtitles)}
+    assert client.post(translate, files=upload).status_code == 422
+    saved["translation"]["providers"] = {
+        "primary": dict(type="deepseek", enabled=True, api_key="internal-secret"),
+        "other": dict(
+            type="custom",
+            endpoint="http://localhost:9900/v1",
+            enabled=True,
+            models=["one", "two"],
+            default_model="two",
+        ),
+    }
+    res = client.put(admin, json=saved)
+    assert res.status_code == 200 and "internal-secret" not in res.text
+    rt.limits["translation"] = 0
+    caps = client.get(API + "/capabilities").json()
+    assert len(caps["translation_presets"]) == 9
+    model = caps["translation_presets"]["deepseek"]["default_model"]
+    assert caps["providers"]["primary"]["models"] == [model]
+    assert caps["translation_defaults"]["default_provider"] == "primary"
+    minimal = client.post(translate, files=upload)
+    assert minimal.status_code == 202
+    assert minimal.json()["request"]["translation"]["model"] == model
+    for overrides, expected in [
+        ({}, model),
+        ({"provider": "other"}, "two"),
+        ({"provider": "other", "model": "one"}, "one"),
+    ]:
+        q = Submit(translation={"enabled": True, **overrides})
+        rt.engine.prepare(q)
+        assert q.translation.model == expected
+    assert (
+        translate_file(
+            client, options={"translation": {"model": "unknown"}}
+        ).status_code
+        == 422
+    )
+
+
+def test_admin_model_discovery(client, monkeypatch):
+    captured = []
+
+    def stub(*args):
+        captured.append(args)
+        return ["new"]
+
+    monkeypatch.setattr("backend.admin.list_models", stub)
+    path = API + "/admin/translation/models"
+    opts = dict(provider="demo", type="custom", endpoint="http://localhost:9999")
+    before = client.get(admin).json()
+    assert client.post(path, json=opts).json() == {"models": ["new"]}
+    assert captured[-1][-1] == "hidden"
+    assert (
+        client.post(path, json=opts | {"endpoint": "http://localhost:9998"}).status_code
+        == 200
+    )
+    assert captured[-1][-1] == ""
+    assert client.get(admin).json() == before
+    client.post(auth + "enable", json={"password": "admin-password"})
+    token = client.post(auth + "reveal", json={}).json()["api_key"]
+    assert (
+        client.post(
+            path, json=opts, headers={"Authorization": "Bearer " + token}
+        ).status_code
+        == 403
+    )
+    assert len(captured) == 2
+
+
+def test_only_model_override(client):
+    form = client.get(admin).json()
+    form["translation"]["providers"]["demo"]["models"].append("alternate")
+    assert client.put(admin, json=form).status_code == 200
+    q = Submit(translation={"enabled": True, "model": "alternate"})
+    client.app.state.runtime.engine.prepare(q)
+    assert q.translation.provider == "demo" and q.translation.model == "alternate"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_saved_translation_policy(enabled):
+    from backend.schema import TranslationConfig
+
+    cfg = TranslationConfig.model_validate(
+        dict(
+            enabled=enabled,
+            default_provider="cloud",
+            default_model="second",
+            providers={
+                "cloud": dict(type="gpt", enabled=True, models=["first", "second"])
+            },
+        )
+    )
+    assert cfg.providers["cloud"].enabled is enabled
+    assert cfg.providers["cloud"].default_model == "second"
+    assert cfg.default_provider == ("cloud" if enabled else None)
+
+
+def test_queued_translation_uses_current_limits(client, monkeypatch):
+    rt = client.app.state.runtime
+    p = rt.cfg.translation.providers["demo"]
+    p.models = ["sample", "A", "remove"]
+    p.default_model = "sample"
+    rt.limits["translation"] = 0
+    t = translate_file(client, options={}).json()
+    seen = []
+    original = rt.translation_params
+
+    def capture(*args):
+        params = original(*args)
+        seen.append((params["model"], params["rate_limit"], params["max_retries"]))
+        return params
+
+    monkeypatch.setattr(rt, "translation_params", capture)
+    form = client.get(admin).json()
+    tr = form["translation"]
+    tr["providers"]["demo"].update(
+        models=["A", "new", "sample"],
+        default_model="A",
+        max_retries=6,
+        rate_limit=42,
+        api_key="hidden",
+    )
+    tr["providers"]["second"] = dict(
+        type="custom", enabled=True, endpoint="http://localhost:9998", models=["other"]
+    )
+    tr["default_provider"] = "second"
+    assert client.put(admin, json=form).status_code == 200
+    assert wait(client, t)["status"] == "succeeded"
+    assert seen == [("sample", 42, 6)]
+
+
+@pytest.mark.parametrize(
+    "change", ["disabled", "removed", "endpoint", "type", "model", "credentials"]
+)
+def test_queued_translation_checks_destination(client, change):
+    rt = client.app.state.runtime
+    rt.limits["translation"] = 0
+    t = translate_file(client).json()
+    services = rt.cfg.translation.providers
+    p = services["demo"]
+    if change == "disabled":
+        p.enabled = False
+    elif change == "removed":
+        del services["demo"]
+    elif change == "endpoint":
+        p.endpoint = "http://localhost:9998"
+    elif change == "type":
+        p.type = "ollama"
+    elif change == "model":
+        p.models = ["new"]
+        p.default_model = "new"
+    else:
+        p.key_env = "ABSENT_TEST_TOKEN"
+    rt.limits["translation"] = 1
+    assert wait(client, t)["error"] == "translation_config_changed"
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_legacy_translation_destination(client, monkeypatch, changed):
+    import hashlib
+
+    rt = client.app.state.runtime
+    rt.limits["translation"] = 0
+    p = rt.cfg.translation.providers["demo"]
+    p.models = ["sample"]
+    p.default_model = "sample"
+
+    # Simulate a task persisted before 0.5.1.
+    def old_ref(provider):
+        raw = provider.model_dump_json(exclude={"default_model"})
+        return hashlib.sha256(raw.encode()).hexdigest()
+
+    with monkeypatch.context() as patch:
+        patch.setattr("backend.engine.provider_ref", old_ref)
+        task = translate_file(client).json()
+    if changed:
+        p.endpoint = "http://localhost:9998"
+    rt.limits["translation"] = 1
+    result = wait(client, task)
+    if changed:
+        assert result["error"] == "translation_config_changed"
+    else:
+        assert result["status"] == "succeeded"

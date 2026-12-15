@@ -1,0 +1,138 @@
+{
+  "providers": {
+    "deepseek": {
+      "label": "DeepSeek",
+      "default_model": "deepseek-flash",
+      "models": [
+        "deepseek-flash",
+        "deepseek-v4-pro"
+      ],
+      "endpoint": null,
+      "url": "https://api.deepseek.com/models",
+      "headers": {
+        "Authorization": "Bearer {key}"
+      }
+    },
+    "openrouter": {
+      "label": "OpenRouter",
+      "default_model": "deepseek/deepseek-v4-flash",
+      "models": [
+        "deepseek/deepseek-v4-flash",
+        "deepseek/deepseek-v4-pro",
+        "anthropic/claude-haiku-5.5",
+        "anthropic/claude-sonnet-5.5",
+        "openai/gpt-6-luna"
+      ],
+      "endpoint": null,
+      "url": "https://openrouter.ai/api/v1/models",
+      "headers": {
+        "Authorization": "Bearer {key}"
+      }
+    },
+    "gemini": {
+      "label": "Gemini",
+      "default_model": "gemini-3.6-flash",
+      "models": [
+        "gemini-3.6-flash",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-pro-preview"
+      ],
+      "endpoint": null,
+      "url": "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000",
+      "headers": {
+        "x-goog-api-key": "{key}"
+      }
+    },
+    "claude": {
+      "label": "Claude",
+      "default_model": "claude-haiku-5-5",
+      "models": [
+        "claude-haiku-5-5",
+        "claude-sonnet-5-5",
+        "claude-opus-5-5"
+      ],
+      "endpoint": null,
+      "url": "https://api.anthropic.com/v1/models?limit=1000",
+      "headers": {
+        "x-api-key": "{key}",
+        "anthropic-version": "2023-06-01"
+      }
+    },
+    "gpt": {
+      "label": "GPT",
+      "default_model": "gpt-6-luna",
+      "models": [
+        "gpt-6-luna",
+        "gpt-6.1-terra",
+        "gpt-6.1-sol"
+      ],
+      "endpoint": null,
+      "url": "https://api.openai.com/v1/models",
+      "headers": {
+        "Authorization": "Bearer {key}"
+      }
+    },
+    "glm": {
+      "label": "GLM (Zhipu AI)",
+      "default_model": "glm-4.7-flash",
+      "models": [
+        "glm-4.7-flash",
+        "glm-5.3-flash",
+        "glm-5.3"
+      ],
+      "endpoint": null,
+      "url": "https://open.bigmodel.cn/api/paas/v4/models",
+      "headers": {
+        "Authorization": "Bearer {key}"
+      }
+    },
+    "groq": {
+      "label": "Groq",
+      "default_model": "openai/gpt-oss-120b",
+      "models": [
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b"
+      ],
+      "endpoint": null,
+      "url": "https://api.groq.com/openai/v1/models",
+      "headers": {
+        "Authorization": "Bearer {key}"
+      }
+    },
+    "ollama": {
+      "label": "Ollama",
+      "default_model": "gemma3:12b",
+      "models": [
+        "gemma3:12b"
+      ],
+      "endpoint": "http://localhost:11434",
+      "url": null,
+      "headers": {}
+    },
+    "custom": {
+      "label": "Custom (OpenAI-compatible)",
+      "default_model": null,
+      "models": [],
+      "endpoint": null,
+      "url": null,
+      "headers": {}
+    }
+  },
+  "exclude": [
+    "embedding",
+    "embed",
+    "tts",
+    "whisper",
+    "dall-e",
+    "moderation",
+    "transcribe",
+    "realtime",
+    "image",
+    "audio",
+    "search",
+    "guard",
+    "davinci",
+    "babbage"
+  ]
+}

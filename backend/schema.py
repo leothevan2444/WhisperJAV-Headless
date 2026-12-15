@@ -1,6 +1,6 @@
 import os
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal, get_args
 
 import yaml
 from fastapi import HTTPException
@@ -13,6 +13,8 @@ from pydantic import (
     StrictBool,
     model_validator,
 )
+
+from .catalog import PRESETS
 
 
 class Strict(BaseModel):
@@ -83,21 +85,121 @@ ProviderType = Literal[
 Tone = Literal["standard", "contextual", "pornify"]
 
 
-class Provider(Strict):
+SourceLanguage = Literal["japanese", "korean", "chinese", "english"]
+TargetLanguage = Literal[
+    "english",
+    "chinese",
+    "indonesian",
+    "portuguese",
+    "spanish",
+    "french",
+    "italian",
+    "thai",
+    "korean",
+]
+LANGUAGE_CODES = dict(
+    japanese="ja",
+    korean="ko",
+    chinese="zh",
+    english="en",
+    indonesian="id",
+    portuguese="pt",
+    spanish="es",
+    french="fr",
+    italian="it",
+    thai="th",
+)
+SOURCES = get_args(SourceLanguage)
+TARGETS = get_args(TargetLanguage)
+SceneThreshold = Annotated[float, Field(ge=1, le=300)]
+BatchSize = Annotated[int, Field(ge=1, le=100)]
+Temperature = Annotated[float, Field(ge=0, le=2)]
+TopP = Annotated[float, Field(ge=0, le=1)]
+
+
+class ProviderLimits(Strict):
+    max_retries: int = Field(3, ge=1, le=10)
+    rate_limit: int | None = Field(None, ge=1, le=1000)
+
+
+class Provider(ProviderLimits):
     type: ProviderType
     api_key: SecretStr | None = Field(None, exclude=True)
-    models: list[str] = Field(min_length=1)
+    models: list[str] = []
+    default_model: str | None = None
     endpoint: str | None = None
     key_env: str | None = None
     enabled: bool = False
 
+    @model_validator(mode="after")
+    def resolve_model(self):
+        preset = PRESETS[self.type]
+        if self.type == "ollama" and not self.endpoint:
+            self.endpoint = preset["endpoint"]
+        if not self.default_model:
+            self.default_model = (
+                self.models[0] if self.models else preset["default_model"]
+            )
+        if not self.models and self.default_model:
+            self.models = [self.default_model]
+        if self.enabled and not self.models:
+            raise ValueError("请指定默认翻译模型")
+        if self.default_model and self.default_model not in self.models:
+            raise ValueError("默认翻译模型未获许可")
+        return self
 
-class TranslationConfig(Strict):
+
+class TranslationDefaults(Strict):
+    default_source: SourceLanguage = "japanese"
+    default_target: TargetLanguage = "chinese"
+    scene_threshold: SceneThreshold = 60
+    max_batch_size: BatchSize = 30
+    temperature: Temperature | None = None
+    top_p: TopP | None = None
     default_provider: str | None = None
-    default_model: str | None = None
     tone: Tone = "standard"
-    enabled: bool = False
+
+    @model_validator(mode="after")
+    def different_languages(self):
+        if self.default_source == self.default_target:
+            raise ValueError("字幕默认源语言与默认目标语言必须不同")
+        return self
+
+
+class TranslationConfig(TranslationDefaults):
     providers: dict[str, Provider] = {}
+
+    @model_validator(mode="before")
+    @classmethod
+    def read_saved_defaults(cls, data):
+        # v0.4 stored settings only. Never turn a globally disabled installation on.
+        if not isinstance(data, dict) or "enabled" not in data:
+            return data
+        data = dict(data)
+        enabled = data.pop("enabled")
+        model = data.pop("default_model", None)
+        providers = {k: dict(p) for k, p in data.get("providers", {}).items()}
+        default = data.get("default_provider")
+        if model and default in providers:
+            providers[default]["default_model"] = model
+        if enabled is not True:
+            for p in providers.values():
+                p["enabled"] = False
+            data["default_provider"] = None
+        return data | {"providers": providers}
+
+    @model_validator(mode="after")
+    def resolve_provider(self):
+        if not self.default_provider:
+            self.default_provider = next(
+                (k for k, p in self.providers.items() if p.enabled), None
+            )
+        elif (
+            self.default_provider not in self.providers
+            or not self.providers[self.default_provider].enabled
+        ):
+            raise ValueError("默认翻译服务必须已启用")
+        return self
 
 
 class Defaults(Strict):
@@ -131,7 +233,14 @@ TaskType = Literal["transcribe", "translate"]
 class TranslateOptions(Strict):
     provider: str | None = None
     model: str | None = None
-    target: Literal["chinese"] = "chinese"
+    target: TargetLanguage | None = None
+    movie_title: str | None = Field(None, max_length=512)
+    names: str | None = Field(None, max_length=4096)
+    plot: str | None = Field(None, max_length=8192)
+    scene_threshold: SceneThreshold | None = None
+    max_batch_size: BatchSize | None = None
+    temperature: Temperature | None = None
+    top_p: TopP | None = None
     tone: Tone | None = None
 
 
@@ -170,7 +279,7 @@ class AppendTranslation(Job):
 
 
 class SubtitleUpload(AppendTranslation):
-    language: Literal["japanese", "korean", "english"] | None = None
+    language: SourceLanguage | None = None
 
 
 def require(ok, why, code=422):

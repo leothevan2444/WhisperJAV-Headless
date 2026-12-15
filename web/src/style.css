@@ -271,7 +271,7 @@ table {
   border-spacing: 0;
   table-layout: fixed;
   width: 100%;
-  min-width: 1100px;
+  min-width: 1170px;
   font-variant-numeric: tabular-nums;
 }
 thead {
@@ -306,7 +306,6 @@ th:nth-child(6) {
   width: 165px;
 }
 th:nth-child(9),
-th:nth-child(7),
 th:nth-child(8) {
   width: 72px;
 }
@@ -712,11 +711,18 @@ summary {
   border-top: 1px solid var(--line);
   margin-top: 12px;
 }
+.provider .buttons {
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+.provider .buttons button {
+  padding-inline: clamp(2px, 1.5vw, 9px);
+}
 .provider .grid {
   margin-top: 5px;
 }
-.provider .long {
-  grid-column: span 2;
+.provider summary, .submit summary {
+  overflow-wrap: anywhere;
 }
 .editor .savebar {
   position: sticky;
@@ -746,4 +752,24 @@ summary {
 
 footer {
   flex-wrap: wrap;
+}
+.film-context label,
+.film-context input,
+.film-context textarea {
+  display: block;
+  width: 100%;
+  margin: 4px 0;
+}
+.film-context textarea {
+  font: inherit;
+  color: inherit;
+  resize: vertical;
+  border: 1px solid var(--line);
+  padding: 4px 9px;
+}
+.tuning .grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+th:nth-child(7) {
+  width: 156px;
 }

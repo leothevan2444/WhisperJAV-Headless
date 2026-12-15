@@ -1,18 +1,20 @@
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import re
 import shutil
 import signal
+import tempfile
 import time
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .engine import Engine, key, provider_ref, usable
+from .engine import Engine, config_ref, key, provider_ref, usable
 from .files import cues, publish, validate
-from .schema import require
+from .schema import TranslateOptions, require
 from .store import FINAL, Store
 
 
@@ -30,6 +32,7 @@ class Runtime:
         self.db = Store(self.root / "database")
         self.engine = engine or Engine(c)
         self.active = {}
+        self.probe_lock = asyncio.Lock()
         self.stopping = False
         self.last_sweep = 0
         self.update_limits()
@@ -310,14 +313,87 @@ class Runtime:
                 raise Failure("conversion_failed")
             publish(t, self.folder(t), v, role, partial)
 
+    def translation_params(self, tr, p, lang):
+        context = "\n".join(
+            f"{label}: {tr[field]}"
+            for field, label in (
+                ("movie_title", "Movie title"),
+                ("names", "Names"),
+                ("plot", "Plot"),
+            )
+            if tr.get(field)
+        )
+        ident = hashlib.sha256(tr["provider"].encode()).hexdigest()
+        return dict(
+            source_lang=lang,
+            provider=p.type,
+            model=tr["model"],
+            target_lang=tr["target"],
+            tone=tr["tone"],
+            endpoint=p.endpoint,
+            api_key=key(p),
+            extra_context=context or None,
+            **{
+                k: tr.get(k)
+                for k in ("scene_threshold", "max_batch_size", "temperature", "top_p")
+            },
+            max_retries=p.max_retries,
+            rate_limit=p.rate_limit,
+            rate_file=str(self.root / "database" / f"provider-{ident}.rate"),
+        )
+
+    async def test_provider(self, name, p, model):
+        tr = TranslateOptions(
+            provider=name, model=model, target="english", tone="standard"
+        )
+        params = self.translation_params(tr.model_dump(), p, "japanese")
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            src = Path(directory) / "test.srt"
+            dst = Path(directory) / "result.srt"
+            src.write_text(
+                "1\n00:00:01,000 --> 00:00:03,000\nこんにちは\n", encoding="utf-8"
+            )
+            proc = await asyncio.create_subprocess_exec(
+                self.engine.python,
+                worker,
+                "translate",
+                str(src),
+                str(dst),
+                cwd=directory,
+                env=self.engine.env() | dict(HOME=directory, TMPDIR=directory),
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            try:
+                await asyncio.wait_for(
+                    proc.communicate(json.dumps(params).encode()), timeout=60
+                )
+            except TimeoutError:
+                require(False, "测试超时，请检查服务或限流设置", 504)
+            finally:
+                if proc.returncode is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    await proc.wait()
+            require(
+                proc.returncode == 0 and dst.is_file() and cues(dst),
+                "测试翻译失败，请检查服务地址、模型和密钥",
+                502,
+            )
+
     async def translate(self, t):
         tr = t["request"]["translation"]
         p = self.cfg.translation.providers.get(tr["provider"])
+        ref = t["effective"]["provider_ref"]
         if (
-            not self.cfg.translation.enabled
-            or not p
+            not p
             or not usable(p)
-            or provider_ref(p) != t["effective"]["provider_ref"]
+            or tr["model"] not in p.models
+            or (ref != provider_ref(p) and ref != config_ref(p))
         ):
             raise Failure("translation_config_changed")
         src = self.attempt(t) / "temp" / "source.srt"
@@ -328,15 +404,7 @@ class Runtime:
             raise Failure("input_missing")
         shutil.copyfile(original, src)
         out = self.attempt(t) / "output" / "translated.srt"
-        params = dict(
-            source_lang=t["effective"]["language"],
-            provider=p.type,
-            model=tr["model"],
-            target_lang="chinese",
-            tone=tr["tone"],
-            endpoint=p.endpoint,
-            api_key=key(p),
-        )
+        params = self.translation_params(tr, p, t["effective"]["language"])
         incomplete = await self.execute(
             t, [self.engine.python, worker, "translate", str(src), str(out)], params
         )
@@ -357,7 +425,7 @@ class Runtime:
         if (
             not m
             or m.version != e["version"]
-            or provider_ref(m) != e["model_ref"]
+            or config_ref(m) != e["model_ref"]
             or not engine.available(e["model"], e["pipeline"])
             or e["device"] not in engine.devices
         ):

@@ -117,7 +117,7 @@ def create_app(cfg=None, engine=None):
     rt = None
     app = FastAPI(
         title="WhisperJAV Headless",
-        version="0.3.0",
+        version="0.5.1",
         lifespan=lifetime,
         docs_url=None,
         redoc_url=None,
@@ -215,10 +215,11 @@ def create_app(cfg=None, engine=None):
             "需要已结束且保留原文字幕的转写任务",
             409,
         )
-        language = next(
-            a["language"] for a in source["artifacts"] if a["role"] == "original"
+        lang = (
+            "english"
+            if source["effective"]["direct_to_english"]
+            else source["effective"]["language"]
         )
-        lang = "english" if language == "en" else language
         effective = rt.engine.prepare_translation(q, lang)
         task_id = uuid.uuid4().hex
         folder = rt.root / "uploads" / task_id
@@ -296,7 +297,9 @@ def create_app(cfg=None, engine=None):
             if subtitle:
                 await asyncio.to_thread(normalize_subtitle, path, folder / "source.srt")
                 path.unlink()
-                e = rt.engine.prepare_translation(q, q.language or c.defaults.language)
+                e = rt.engine.prepare_translation(
+                    q, q.language or c.translation.default_source
+                )
             else:
                 await inspect(path)
                 e = rt.engine.prepare(q)
@@ -364,12 +367,7 @@ def create_app(cfg=None, engine=None):
             attempts=rt.db.related(id, "attempts"),
             input_available=rt.input_available(t),
             translation_retry=t["status"] == "failed" and rt.translation_retry(t),
-            can_translate=t["status"] in FINAL
-            and rt.has_original(t)
-            and (
-                t["effective"].get("direct_to_english")
-                or t["effective"]["language"] != "chinese"
-            ),
+            can_translate=t["status"] in FINAL and rt.has_original(t),
         )
 
     @app.post(API + "/tasks/{id}/cancel")
@@ -467,7 +465,7 @@ def create_app(cfg=None, engine=None):
                 }
             )
             example = (
-                {"language": "japanese"}
+                {"language": "japanese", "translation": {"target": "english"}}
                 if tr
                 else {
                     "engine": {"direct_to_english": False},

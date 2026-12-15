@@ -1,11 +1,11 @@
-import { useState } from "react";
+import { Providers, type ProviderAction } from "./providers";
+import { languageNames, TranslationTuning } from "./translation";
+import { useSettingsNotice } from "./useSettingsNotice";
+import { useState, useRef } from "react";
 
 type Dict = Record<string, any>;
 const captions: Record<string, string> = {
-  japanese: "日语",
-  chinese: "中文",
-  english: "英语",
-  korean: "韩语",
+  ...languageNames,
   aggressive: "积极",
   conservative: "保守",
   standard: "标准",
@@ -14,18 +14,6 @@ const captions: Record<string, string> = {
   semantic: "语义",
   auto: "自动",
 };
-const types = [
-  "deepseek",
-  "openrouter",
-  "gemini",
-  "claude",
-  "gpt",
-  "glm",
-  "groq",
-  "ollama",
-  "custom",
-];
-const remote = (kind: string) => kind === "custom" || kind === "ollama";
 const splitModels = (s: string) =>
   s
     .split(/[,，]/)
@@ -61,6 +49,8 @@ function Choice({
 }
 
 type Props = {
+  providerAction: ProviderAction;
+  active: boolean;
   settings: Dict;
   caps: Dict;
   authenticated: boolean;
@@ -69,6 +59,8 @@ type Props = {
   busy: boolean;
 };
 export function ServiceEditor({
+  providerAction,
+  active,
   settings,
   caps,
   authenticated,
@@ -77,10 +69,10 @@ export function ServiceEditor({
   busy,
 }: Props) {
   const [draft, setDraft] = useState<Dict>(),
-    [group, tab] = useState("调度与存储"),
-    [name, rename] = useState(""),
-    [error, fail] = useState(""),
-    [message, report] = useState("");
+    [group, tab] = useState("调度与存储");
+  const { message, error, clear, report, fail } = useSettingsNotice(active);
+  const activeRef = useRef(false);
+  activeRef.current = active && group === "字幕翻译";
   const current = draft ?? settings;
   const { defaults: d, translation: tr, execution: x, retention: r } = current;
   const minimumDays = Math.max(
@@ -97,22 +89,19 @@ export function ServiceEditor({
       ? `任务历史至少需保留 ${minimumDays} 天，不能短于其他保留期限`
       : "";
   const b = d.balanced;
-  const providers: Record<string, Dict> = tr.providers;
   const stale = draft && draft.revision !== settings.revision;
   function edit(change: (s: Dict) => void) {
     const next = structuredClone(current);
     change(next);
     setDraft(next);
     dirty(true);
-    fail("");
-    report("");
+    clear();
   }
   function reset() {
     setDraft(undefined);
     dirty(false);
-    rename("");
-    report("");
-    fail("");
+
+    clear();
   }
   function numbers(section: string, labels: Record<string, string>) {
     return Object.entries(labels).map(([k, l]) => (
@@ -142,51 +131,34 @@ export function ServiceEditor({
       )
       .map(([k]) => k);
   }
-  function add() {
-    const key = name.trim();
-    if (
-      !key ||
-      Object.hasOwn(providers, key) ||
-      ["__proto__", "constructor", "prototype"].includes(key)
-    ) {
-      fail("请输入不重复的服务名称");
-      return;
-    }
-    edit(
-      (s) =>
-        (s.translation.providers[key] = {
-          type: "custom",
-          enabled: false,
-          models: [],
-          endpoint: null,
-          has_key: false,
-        }),
-    );
-    rename("");
-  }
-  function update(key: string, patch: Dict) {
-    edit((s) => {
-      const t = s.translation,
-        p = t.providers[key];
-      Object.assign(p, patch);
-      if (t.default_provider === key) {
-        if (!p.enabled) t.default_provider = null;
-        if (!p.enabled || !p.models.includes(t.default_model))
-          t.default_model = null;
-      }
-    });
-  }
   async function submit() {
     if (!draft || stale || busy || retentionError) return;
-    fail("");
-    report("");
+    clear();
+    if (tr.default_source === tr.default_target) {
+      tab("字幕翻译");
+      fail("字幕默认源语言与默认目标语言必须不同");
+      return;
+    }
     const body = structuredClone(draft);
+    body.translation.scene_threshold ??= 60;
+    body.translation.max_batch_size ??= 30;
     for (const [key, p] of Object.entries(body.translation.providers) as [
       string,
       Dict,
     ][]) {
-      if (!p.models.length) {
-        tab("中文翻译");
+      p.default_model = p.default_model?.trim() || null;
+      p.models = [
+        ...new Set(
+          [
+            p.default_model,
+            ...(p.modelText === undefined
+              ? p.models
+              : splitModels(p.modelText)),
+          ].filter(Boolean),
+        ),
+      ];
+      if (p.enabled && !p.default_model) {
+        tab("字幕翻译");
         fail(key + " 至少需要一个模型");
         return;
       }
@@ -212,11 +184,15 @@ export function ServiceEditor({
         <p className="warn">未启用鉴权，所有可连接用户均可修改服务配置。</p>
       )}
       <div className="tabs">
-        {["调度与存储", "转写默认值", "中文翻译"].map((t) => (
+        {["调度与存储", "转写默认值", "字幕翻译"].map((t) => (
           <button
             key={t}
             className={t === group ? "chosen" : ""}
-            onClick={() => tab(t)}
+            disabled={busy}
+            onClick={() => {
+              if (group !== t) clear();
+              tab(t);
+            }}
           >
             {t}
           </button>
@@ -418,46 +394,23 @@ export function ServiceEditor({
             </p>
           </>
         )}
-        {group === "中文翻译" && (
+        {group === "字幕翻译" && (
           <>
-            <p>
-              <label>
-                <input
-                  type="checkbox"
-                  checked={tr.enabled}
-                  onChange={(e) =>
-                    edit((s) => (s.translation.enabled = e.target.checked))
-                  }
-                />{" "}
-                允许任务使用中文翻译
-              </label>
-            </p>
             <p className="warn">
-              只有任务明确请求翻译时才发送字幕。更换或停用供应商可能使等待中的翻译失败。
+              只有任务明确请求翻译时才发送字幕。切换默认服务只影响新任务。原服务不可用、类型或地址改变、所选模型不再获许可时，排队任务将停止翻译。
             </p>
             <div className="grid">
               <Choice
-                label="默认翻译服务"
-                value={tr.default_provider}
-                blank="提交时指定"
-                items={Object.keys(providers).filter(
-                  (k) => providers[k].enabled,
-                )}
-                set={(v) =>
-                  edit((s) => {
-                    s.translation.default_provider = v || null;
-                    s.translation.default_model = null;
-                  })
-                }
+                label="字幕默认源语言"
+                value={tr.default_source}
+                items={caps.translation_sources}
+                set={(v) => edit((s) => (s.translation.default_source = v))}
               />
               <Choice
-                label="默认翻译模型"
-                value={tr.default_model}
-                blank="首个许可模型"
-                items={providers[tr.default_provider]?.models || []}
-                set={(v) =>
-                  edit((s) => (s.translation.default_model = v || null))
-                }
+                label="默认目标语言"
+                value={tr.default_target}
+                items={caps.translation_targets}
+                set={(v) => edit((s) => (s.translation.default_target = v))}
               />
               <Choice
                 label="翻译风格"
@@ -466,130 +419,24 @@ export function ServiceEditor({
                 set={(v) => edit((s) => (s.translation.tone = v))}
               />
             </div>
-            <h2>翻译供应商</h2>
-            <div className="buttons">
-              <input
-                aria-label="新服务名称"
-                placeholder="新服务名称"
-                maxLength={100}
-                value={name}
-                onChange={(e) => rename(e.target.value)}
-              />
-              <button onClick={add}>添加服务</button>
-            </div>
-            {Object.entries(providers).map(([k, p]) => (
-              <div className="provider" key={k}>
-                <div className="buttons">
-                  <b>{k}</b>
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={p.enabled}
-                      onChange={(e) => update(k, { enabled: e.target.checked })}
-                    />{" "}
-                    启用此服务
-                  </label>
-                  <span className="spacer" />
-                  <button
-                    className="danger"
-                    onClick={() => {
-                      if (confirm("移除翻译服务 " + k + "？保存配置后生效。"))
-                        edit((s) => {
-                          const t = s.translation;
-                          delete t.providers[k];
-                          if (t.default_provider === k) {
-                            t.default_provider = null;
-                            t.default_model = null;
-                          }
-                        });
-                    }}
-                  >
-                    移除
-                  </button>
-                </div>
-                <div className="grid">
-                  <Choice
-                    label="供应商类型"
-                    value={p.type}
-                    items={types}
-                    set={(v) =>
-                      update(k, {
-                        type: v,
-                        endpoint: null,
-                        has_key: false,
-                        api_key: "",
-                        clear_key: true,
-                      })
-                    }
-                  />
-                  {remote(p.type) && (
-                    <label className="long">
-                      服务地址
-                      <input
-                        type="url"
-                        placeholder="http://host:port/v1"
-                        value={p.endpoint || ""}
-                        onChange={(e) =>
-                          update(k, {
-                            endpoint: e.target.value || null,
-                            has_key: false,
-                            api_key: "",
-                            clear_key: true,
-                          })
-                        }
-                      />
-                    </label>
-                  )}
-                  <label className="long">
-                    许可模型（逗号分隔）
-                    <input
-                      value={p.modelText ?? p.models.join(", ")}
-                      onChange={(e) =>
-                        update(k, {
-                          models: splitModels(e.target.value),
-                          modelText: e.target.value,
-                        })
-                      }
-                    />
-                  </label>
-                  <label>
-                    供应商密钥
-                    <input
-                      type="password"
-                      autoComplete="new-password"
-                      placeholder={
-                        p.has_key && !p.clear_key
-                          ? "已设置，留空保留"
-                          : "未设置"
-                      }
-                      value={p.api_key || ""}
-                      onChange={(e) =>
-                        update(k, { api_key: e.target.value, clear_key: false })
-                      }
-                    />
-                  </label>
-                  {p.has_key && (
-                    <label>
-                      <input
-                        type="checkbox"
-                        checked={!!p.clear_key}
-                        onChange={(e) =>
-                          update(k, {
-                            clear_key: e.target.checked,
-                            api_key: "",
-                          })
-                        }
-                      />{" "}
-                      清除已保存密钥
-                    </label>
-                  )}
-                </div>
-              </div>
-            ))}
-            <p>
-              更改类型或地址后需要重新填写密钥。Custom 和 Ollama
-              可按服务要求留空。保存不会发起测试请求。
-            </p>
+            <TranslationTuning
+              values={tr}
+              change={(key, value) => edit((s) => (s.translation[key] = value))}
+            />
+            <Providers
+              tr={tr}
+              presets={caps.translation_presets}
+              change={(fn) => edit((s) => fn(s.translation))}
+              dirty={!!draft}
+              call={providerAction}
+              fail={(msg) => {
+                if (activeRef.current) fail(msg);
+              }}
+              report={(msg) => {
+                if (activeRef.current) report(msg);
+              }}
+              clear={clear}
+            />
           </>
         )}
       </fieldset>

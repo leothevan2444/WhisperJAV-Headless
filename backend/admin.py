@@ -1,5 +1,6 @@
 """Editable runtime settings. The process owns the database directory exclusively."""
 
+import asyncio
 import json
 import logging
 import os
@@ -13,17 +14,19 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import Field, PositiveInt, SecretStr
 
 from .auth import require_admin
+from .catalog import PRESETS, list_models
 from .engine import LANG, MODES, SENS, fields, key, usable, validate_option
 from .schema import (
     Defaults,
     Execution,
     Provider,
+    ProviderLimits,
     ProviderType,
     Retention,
     Strict,
     Submit,
-    Tone,
     TranslationConfig,
+    TranslationDefaults,
     require,
 )
 
@@ -40,22 +43,19 @@ class LogLevel(Strict):
     level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 
 
-class ProviderForm(Strict):
+class ProviderForm(ProviderLimits):
     type: ProviderType
     enabled: bool
-    models: list[str] = Field(min_length=1)
+    models: list[str] = []
+    default_model: str | None = None
     endpoint: str | None = None
     has_key: bool = False
     api_key: SecretStr | None = None
     clear_key: bool = False
 
 
-class TranslationForm(Strict):
-    enabled: bool
+class TranslationForm(TranslationDefaults):
     providers: dict[str, ProviderForm]
-    default_provider: str | None = None
-    default_model: str | None = None
-    tone: Tone = "standard"
 
 
 class CommonSettings(Strict):
@@ -115,7 +115,12 @@ def provider(name, form, old):
         and len(set(form.models)) == len(form.models),
         "翻译模型不能为空或重复",
     )
-    endpoint = form.endpoint or None
+    require(
+        form.default_model is None
+        or (form.default_model and form.default_model.strip() == form.default_model),
+        "默认模型不能为空或包含首尾空格",
+    )
+    endpoint = form.endpoint or PRESETS[form.type]["endpoint"]
     if form.type in ("custom", "ollama"):
         try:
             url = urlsplit(endpoint or "")
@@ -130,8 +135,25 @@ def provider(name, form, old):
         require(valid, "请填写有效的 HTTP(S) 翻译地址，不要包含凭据、查询参数或片段")
     else:
         require(not endpoint, "云供应商不能指定自定义地址")
+    require(
+        not form.default_model or not form.models or form.default_model in form.models,
+        "默认翻译模型未获许可",
+    )
+    require(
+        not form.enabled
+        or form.models
+        or form.default_model
+        or PRESETS[form.type]["default_model"],
+        "请指定默认翻译模型",
+    )
     p = Provider(
-        type=form.type, enabled=form.enabled, models=form.models, endpoint=endpoint
+        type=form.type,
+        enabled=form.enabled,
+        models=form.models,
+        default_model=form.default_model,
+        endpoint=endpoint,
+        rate_limit=form.rate_limit,
+        max_retries=form.max_retries,
     )
     if form.api_key:
         require(
@@ -206,12 +228,10 @@ class ServiceSettings:
         if t.default_provider:
             selected = providers.get(t.default_provider)
             require(selected and usable(selected), "默认翻译服务必须已启用且可用")
-            require(
-                not t.default_model or t.default_model in selected.models,
-                "默认翻译模型未获许可",
-            )
         else:
-            require(not t.default_model, "请先选择默认翻译服务")
+            t.default_provider = next(
+                (k for k, p in providers.items() if usable(p)), None
+            )
         tr = TranslationConfig(
             **t.model_dump(exclude={"providers"}), providers=providers
         )
@@ -253,3 +273,48 @@ async def read(request: Request):
 @router.put("/settings", summary="保存并应用服务配置，需提供当前 revision")
 async def save(request: Request, body: ServiceForm):
     return request.app.state.settings.save(body)
+
+
+class ProviderTest(Strict):
+    provider: str
+    model: str | None = None
+
+
+@router.post(
+    "/translation/test", summary="用合成字幕测试已保存的翻译服务，可能产生费用"
+)
+async def test_translation(request: Request, body: ProviderTest):
+    rt = request.app.state.runtime
+    tr = rt.cfg.translation
+    p = tr.providers.get(body.provider)
+    require(p and usable(p), "请先保存并启用该服务")
+    model = body.model or p.default_model
+    require(model in p.models, "翻译模型未许可")
+    require(not rt.probe_lock.locked(), "另一个连接测试正在执行", 409)
+    async with rt.probe_lock:
+        await rt.test_provider(body.provider, p, model)
+    return {"success": True, "model": model}
+
+
+class ModelQuery(Strict):
+    provider: str
+    type: ProviderType
+    endpoint: str | None = None
+    api_key: SecretStr | None = None
+    clear_key: bool = False
+
+
+@router.post("/translation/models", summary="按需读取供应商模型列表，不修改许可范围")
+async def models(request: Request, body: ModelQuery):
+    old = request.app.state.runtime.cfg.translation.providers.get(body.provider)
+    form = ProviderForm(**body.model_dump(exclude={"provider"}), enabled=False)
+    p = provider(body.provider, form, old)
+    token = key(p)
+    require(token or p.type in ("openrouter", "custom", "ollama"), "请填写供应商密钥")
+    try:
+        result = await asyncio.wait_for(
+            asyncio.to_thread(list_models, p.type, p.endpoint, token), timeout=15
+        )
+    except (OSError, ValueError, TypeError, AttributeError, TimeoutError):
+        require(False, "未能获取模型列表，请检查地址、密钥和网络，或手动输入模型", 502)
+    return {"models": result}

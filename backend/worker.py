@@ -9,11 +9,14 @@ if __name__ == "__main__":
     source = Path(sys.argv[2])
     target = Path(sys.argv[3])
     if sys.argv[1] == "translate":
+        from translation_policy import provider_policy
         from whisperjav.translate.service import translate_with_config
 
-        result = translate_with_config(
-            input_path=source, output_path=str(target), **json.load(sys.stdin)
-        )
+        params = json.load(sys.stdin)
+        with provider_policy(params):
+            result = translate_with_config(
+                input_path=source, output_path=str(target), **params
+            )
         if not result or not Path(result).is_file():
             sys.exit(1)
         if Path(result) != target:

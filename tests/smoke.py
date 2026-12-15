@@ -30,7 +30,8 @@ try:
     assert data["status"] == "succeeded" and len(data["artifacts"]) == 2
     for a in data["artifacts"]:
         assert len(api("tasks/" + t["id"] + "/artifacts/" + a["id"])) == a["size"]
-        print(a["format"], a["size"])
+        assert a["name"] == "original.ja." + a["format"]
+        print(a["name"], a["size"])
 finally:
     p.terminate()
     p.wait()
