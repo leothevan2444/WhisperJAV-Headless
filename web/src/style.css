@@ -145,7 +145,13 @@ header strong {
   font-size: 16px;
   letter-spacing: 0.1px;
 }
-header strong svg {
+.app-icon.svg-inline--fa {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+header .logo {
+  filter: brightness(0) invert(1);
   height: 23px;
   width: 23px;
 }
@@ -350,7 +356,22 @@ footer {
 footer button {
   padding: 1px 6px;
 }
-footer span:not(.dot, .spacer) {
+footer .readiness {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+footer .upstream {
+  color: var(--blue);
+  text-decoration: none;
+  white-space: nowrap;
+  margin-left: auto;
+}
+footer .upstream:hover {
+  text-decoration: underline;
+}
+footer > span:not(.readiness, .spacer),
+footer .upstream {
   border-left: 1px solid var(--line);
   padding-left: 10px;
 }
@@ -448,7 +469,93 @@ dialog header {
   padding: 20px;
 }
 .login h1 {
-  font-size: 18px;
+  margin: 0;
+  font-size: clamp(19px, 6vw, 24px);
+  line-height: 1.25;
+  color: #20547f;
+}
+.login h1 + p {
+  font-size: 16px;
+  margin: 1px 0 18px;
+  color: #526b80;
+}
+.keybox {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  white-space: nowrap;
+  margin: 12px 0;
+}
+.keybox input,
+.keybox code {
+  font: 13px/1.5 monospace;
+  min-width: 0;
+}
+.keybox button {
+  padding: 6px;
+  flex: none;
+}
+.engines > details > summary {
+  line-height: 21px;
+}
+.engine-row {
+  display: inline-grid;
+  grid-template-columns: 1.3fr 1fr 1fr;
+  width: calc(100% - 22px);
+  vertical-align: top;
+  font-weight: 400;
+}
+.engine-row small {
+  margin-left: 6px;
+  font-weight: 400;
+  color: var(--blue);
+}
+.engine-row > :last-child,
+.model-row > :last-child {
+  text-align: right;
+}
+.weight-count,
+.model-head,
+.engine-options p {
+  color: #526b80;
+}
+.weight-count {
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.model-row,
+.option-row {
+  display: grid;
+  grid-template-columns: 2fr 2fr 1fr;
+  gap: 8px;
+  padding: 4px 7px;
+  border-bottom: 1px solid var(--chrome);
+}
+.model-head {
+  background: var(--chrome);
+  font-size: 12px;
+}
+.engine-options {
+  border: none;
+  margin: 3px 0 0;
+  padding: 3px 7px;
+}
+.engine-options summary {
+  color: var(--blue);
+  font-size: 12px;
+}
+.option-row {
+  grid-template-columns: 2fr 3fr;
+}
+@media (max-width: 500px) {
+  .engine-row {
+    grid-template-columns: 1.5fr 1fr 1fr;
+    font-size: 12px;
+  }
+  .engine-row small {
+    font-size: 11px;
+    margin-left: 3px;
+  }
 }
 .login button,
 .buttons,
@@ -459,7 +566,6 @@ p {
   margin: 7px 0;
 }
 .submit > input,
-.keybox input,
 .grid input:not([type="checkbox"]),
 select,
 .login input {
@@ -490,7 +596,6 @@ details[open] summary {
 summary {
   font-weight: 600;
 }
-.keybox button,
 .empty button {
   display: inline-flex;
   margin: 5px 4px 0 0;
@@ -533,7 +638,11 @@ summary {
   header {
     padding: 3px 5px;
   }
-  header small,
+  header small {
+    display: block;
+    font-size: 11px;
+    white-space: nowrap;
+  }
   nav i,
   nav .spacer,
   header a svg,
@@ -542,6 +651,7 @@ summary {
     display: none;
   }
   header strong {
+    line-height: 1.2;
     font-size: 14px;
   }
   header a,
@@ -564,7 +674,8 @@ summary {
     padding: 4px;
     font-size: 11px;
   }
-  footer span:not(.dot, .spacer) {
+  footer > span:not(.readiness, .spacer),
+  footer .upstream {
     padding-left: 4px;
   }
   .grid {

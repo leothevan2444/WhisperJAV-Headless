@@ -1,3 +1,4 @@
+import { Icon } from "./icon";
 import { ServiceEditor } from "./service";
 import { AccessSettings, Login, useAccess } from "./access";
 import React, { useState, useEffect, useRef } from "react";
@@ -507,39 +508,6 @@ function progress(t: Dict) {
       : "")
   );
 }
-const icons = {
-  wave: "M2 10v4m4-9v14M10 2v20m4-15v10m4-13v16m4-11v6",
-  plus: "M12 4v16M4 12h16",
-  stop: "M5 5h14v14H5z",
-  retry: "M3 11a9 9 0 1 1 2 7M3 4v7h7",
-  trash: "M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7",
-  refresh:
-    "M3 10a9 9 0 0 1 16-4l2 3m0-6v6h-6M21 14a9 9 0 0 1-16 4l-2-3m0 6v-6h6",
-  settings:
-    "M3 6h8m4 0h6M3 12h2m4 0h12M3 18h10m4 0h4M11 4h4v4h-4zM5 10h4v4H5zM13 16h4v4h-4z",
-  book: "M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14",
-  search: "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0m-2 5 6 6",
-  list: "M3 5h2m4 0h12M3 12h2m4 0h12M3 19h2m4 0h12",
-  download: "M12 2v13m-5-5 5 5 5-5M3 16v5h18v-5",
-  close: "M5 5l14 14M19 5 5 19",
-};
-function Icon({ name }: { name: keyof typeof icons }) {
-  return (
-    <svg
-      aria-hidden="true"
-      width="16"
-      height="16"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="1.9"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-    >
-      <path d={icons[name]} />
-    </svg>
-  );
-}
 function Modal({
   title,
   close,
@@ -609,31 +577,77 @@ function Options({
       {tab === "访问控制" ? (
         <AccessSettings access={access.access!} refresh={access.refresh} />
       ) : tab === "ASR 引擎选项" ? (
-        <>
-          <p>提交任务时可选择流水线。展开查看模型、语言及支持的参数。</p>
-          {Object.entries(caps.pipelines).map(([k, p]: [string, any]) => (
-            <details key={k}>
-              <summary>
-                {k}　
-                <span className={p.available ? "good" : "warn"}>
-                  {p.available ? "可用" : "缺少 " + p.missing.join("、")}
-                </span>
-              </summary>
-              {Object.entries(p.models).map(([name, m]: [string, any]) => (
-                <p key={name}>
-                  <b>{name}</b>　
-                  {m.available
-                    ? m.languages.map(text).join("、")
-                    : "缺少模型权重"}
-                </p>
-              ))}
-              <details>
-                <summary>可用参数与版本</summary>
-                <pre>{JSON.stringify(p, null, 2)}</pre>
+        <div className="engines">
+          <p>
+            WhisperJAV {caps.version}　·　
+            {caps.devices.join(" / ").toUpperCase()}　·　展开查看模型与参数
+          </p>
+          {Object.entries(caps.pipelines).map(([k, p]: [string, any]) => {
+            const models = Object.entries<Dict>(p.models);
+            const loaded = models.filter(([, m]) => m.available).length;
+            const params = Object.entries<any>(p.parameters);
+            return (
+              <details key={k}>
+                <summary>
+                  <span className="engine-row">
+                    <strong>
+                      {k}
+                      {k === settings.defaults.pipeline && <small>默认</small>}
+                    </strong>
+                    <span className="weight-count">
+                      权重 {loaded}/{models.length}
+                    </span>
+                    <span className={p.available ? "good" : "warn"}>
+                      {p.available ? "可用" : "缺少 " + p.missing.join("、")}
+                    </span>
+                  </span>
+                </summary>
+                <div className="model-row model-head">
+                  <span>模型</span>
+                  <span>支持语言</span>
+                  <span>本地权重</span>
+                </div>
+                {models.map(([name, m]) => (
+                  <div className="model-row" key={name}>
+                    <b>{name}</b>
+                    <span>{m.languages.map(text).join("、")}</span>
+                    <span className={m.available ? "good" : "warn"}>
+                      {m.available ? "已就绪" : "缺失"}
+                    </span>
+                  </div>
+                ))}
+                {!models.length && <p>尚未注册模型</p>}
+                <details className="engine-options">
+                  <summary>参数范围（{params.length}）与模型版本</summary>
+                  {params.map(([key, value]) => (
+                    <div className="option-row" key={key}>
+                      <code>{key}</code>
+                      <span>
+                        {Array.isArray(value)
+                          ? value.join(" / ")
+                          : (value.type === "integer" ? "整数 " : "") +
+                            value.min +
+                            " – " +
+                            value.max}
+                      </span>
+                    </div>
+                  ))}
+                  {models.length > 0 && <h2>注册版本</h2>}
+                  {models.map(([name, m]) => (
+                    <div className="option-row" key={name}>
+                      <b>{name}</b>
+                      <code>{m.version}</code>
+                    </div>
+                  ))}
+                  <p>
+                    基准测试记录　CPU {p.cpu_benchmark ? "已测" : "未测"}　CUDA{" "}
+                    {p.cuda_benchmark ? "已测" : "未测"}
+                  </p>
+                </details>
               </details>
-            </details>
-          ))}
-        </>
+            );
+          })}
+        </div>
       ) : null}
       <div hidden={tab !== "服务配置"}>
         <ServiceEditor
@@ -943,8 +957,18 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
     <main className="workspace">
       <header>
         <strong>
-          <Icon name="wave" />
-          WhisperJAV <small>Headless</small>
+          <img
+            className="logo"
+            alt=""
+            src={new URL("./logo.svg", import.meta.url).href}
+          />
+          <span>
+            WhisperJAV{" "}
+            <small>
+              Headless
+              {status?.headless_version && ` v${status.headless_version}`}
+            </small>
+          </span>
         </strong>
         <span className="spacer" />
         <a href="/docs" target="_blank" rel="noreferrer">
@@ -956,7 +980,10 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
           服务设置
         </button>
         {access.access?.enabled && (
-          <button onClick={access.logout}>退出</button>
+          <button onClick={access.logout}>
+            <Icon name="logout" />
+            退出
+          </button>
         )}
       </header>
       <nav>
@@ -973,6 +1000,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
           title="选中有可用非中文原文字幕的已结束转写任务"
           onClick={() => show("追加翻译")}
         >
+          <Icon name="translate" />
           追加翻译
         </button>
         <i />
@@ -1049,7 +1077,15 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
                 error("");
               }}
             >
-              <Icon name="list" />
+              <Icon
+                name={
+                  k === "transcribe"
+                    ? "transcribe"
+                    : k === "translate"
+                      ? "translate"
+                      : "list"
+                }
+              />
               {k ? text(k) + "任务" : "全部任务"}
               <span className="spacer" />
               <small>{k ? status?.by_type[k] || 0 : total}</small>
@@ -1068,7 +1104,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
                 error("");
               }}
             >
-              {s ? <span className={"dot " + s} /> : <Icon name="list" />}
+              {s ? <span className={"dot " + s} /> : <Icon name="signal" />}
               {s ? text(s) : "全部状态"}
               <span className="spacer" />
               <small>{s ? counts[s] || 0 : total}</small>
@@ -1100,7 +1136,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
                         }}
                       >
                         {title}
-                        {sort === k ? (desc ? " ▾" : " ▴") : ""}
+                        {sort === k && <Icon name={desc ? "down" : "up"} />}
                       </button>
                     </th>
                   ))}
@@ -1144,7 +1180,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
                             .join("、")}
                         >
                           {" "}
-                          ⚠
+                          <Icon name="warning" />
                         </span>
                       )}
                     </td>
@@ -1232,14 +1268,16 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
         </div>
       </div>
       <footer>
-        <span className={"dot " + (online ? "succeeded" : "failed")} />
-        {failure
-          ? "连接异常"
-          : online
-            ? "服务已就绪"
-            : status
-              ? "服务未就绪"
-              : "连接中"}
+        <span className="readiness">
+          <span className={"dot " + (online ? "succeeded" : "failed")} />
+          {failure
+            ? "连接异常"
+            : online
+              ? "服务已就绪"
+              : status
+                ? "服务未就绪"
+                : "连接中"}
+        </span>
         {status && (
           <>
             {[...status.devices, "translation"].map((k) => (
@@ -1254,7 +1292,16 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
             </span>
             <span className="spacer" />
             <span>{access.access?.enabled ? "已登录" : "未启用鉴权"}</span>
-            <span className="wide">WhisperJAV {caps?.version}</span>
+            {caps?.version && (
+              <a
+                className="upstream"
+                href="https://github.com/meizhong986/WhisperJAV"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                基于 WhisperJAV {caps.version}
+              </a>
+            )}
           </>
         )}
       </footer>

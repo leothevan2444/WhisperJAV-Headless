@@ -1,4 +1,5 @@
-import { useState, useEffect } from "react";
+import { Icon } from "./icon";
+import { useState, useEffect, useRef } from "react";
 
 export type Access = {
   enabled: boolean;
@@ -76,8 +77,8 @@ export function Login({ refresh }: { refresh: () => Promise<void> }) {
         }
       }}
     >
-      <b>WhisperJAV</b>
-      <h1>任务管理</h1>
+      <h1>WhisperJAV Headless</h1>
+      <p>Web UI</p>
       <label>
         Web 访问密码
         <input
@@ -115,6 +116,7 @@ export function AccessSettings({
   refresh: () => Promise<void>;
 }) {
   const [action, select] = useState<Action>();
+  const keyField = useRef<HTMLInputElement>(null);
   const [secret, show] = useState("");
   const [message, notify] = useState("");
   const [problem, error] = useState("");
@@ -182,16 +184,29 @@ export function AccessSettings({
           ? "浏览器使用 Web 密码登录，程序使用独立的 API Key。"
           : "当前无需登录。任何能连接服务的人都能操作任务、下载字幕和更改设置。"}
       </p>
-      {access.enabled && !action && !secret && (
-        <div className="buttons">
-          <span>
-            API Key　<code>••••••••{access.suffix}</code>
-          </span>
+      {access.enabled && !action && (
+        <div className="keybox">
+          <span>API Key</span>
+          {secret ? (
+            <input
+              ref={keyField}
+              readOnly
+              aria-label="API Key"
+              value={secret}
+              style={{ width: `calc(${secret.length + 1}ch + 20px)` }}
+              onFocus={(e) => e.target.select()}
+            />
+          ) : (
+            <code>••••••••{access.suffix}</code>
+          )}
           <button
+            title={secret ? "隐藏 API Key" : "显示 API Key"}
+            aria-label={secret ? "隐藏 API Key" : "显示 API Key"}
             disabled={busy}
             onClick={async () => {
-              setBusy(true);
               choose();
+              if (secret) return;
+              setBusy(true);
               try {
                 show((await auth("reveal", {})).api_key);
               } catch (ex) {
@@ -201,44 +216,37 @@ export function AccessSettings({
               }
             }}
           >
-            显示
+            <Icon name={secret ? "hide" : "show"} />
           </button>
+          {secret && (
+            <button
+              title="复制 API Key"
+              aria-label="复制 API Key"
+              onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(secret);
+                  notify("已复制");
+                } catch {
+                  const el = keyField.current;
+                  if (!el) return;
+                  el.select();
+                  notify(
+                    document.execCommand("copy")
+                      ? "已复制"
+                      : "已选中，请手动复制",
+                  );
+                }
+              }}
+            >
+              <Icon name="copy" />
+            </button>
+          )}
         </div>
       )}
       {!action && problem && (
         <p role="alert" className="error">
           {problem}
         </p>
-      )}
-      {access.enabled && secret && (
-        <div className="keybox">
-          <input
-            readOnly
-            aria-label="API Key"
-            value={secret}
-            onFocus={(e) => e.target.select()}
-          />
-          <button
-            onClick={async () => {
-              try {
-                await navigator.clipboard.writeText(secret);
-                notify("已复制");
-              } catch {
-                const el =
-                  document.querySelector<HTMLInputElement>(".keybox input")!;
-                el.select();
-                notify(
-                  document.execCommand("copy")
-                    ? "已复制"
-                    : "已选中，请手动复制",
-                );
-              }
-            }}
-          >
-            复制密钥
-          </button>
-          <button onClick={() => choose()}>隐藏</button>
-        </div>
       )}
       {message && <p role="status">{message}</p>}
       {!action && (

@@ -1,4 +1,4 @@
-# WhisperJAV Headless
+# <img src="web/src/logo.svg" width="32" height="32" alt=""> WhisperJAV Headless
 
 Linux 单机字幕任务服务。FastAPI、SQLite 持久化队列、中文 Web 管理界面与独立的 WhisperJAV 1.10.3 引擎运行在一个容器内。
 
@@ -6,7 +6,7 @@ Linux 单机字幕任务服务。FastAPI、SQLite 持久化队列、中文 Web �
 
 ## 快速开始
 
-需要 Linux、Docker Engine 与支持 Compose v2 语法的 Docker Compose。初次构建会从 GitHub、PyPI、PyTorch 及 npm 下载公开依赖，镜像不包含模型和媒体。CPU 构建在 x86-64 上测试。建议为构建和镜像预留至少 25 GiB 磁盘，首个日语模型任务预留 8 GiB 以上可用内存。
+需要 Linux、Docker Engine 与支持 Compose v2 语法的 Docker Compose。初次构建会从 GitHub、PyPI、PyTorch 及 npm 下载公开依赖，构建脚本将固定版本的 WhisperJAV 和引擎依赖打包到镜像中。启动已有镜像无需重新拉取上游源码。识别模型权重和媒体由部署方提供。CPU 构建在 x86-64 上测试。建议为构建和镜像预留至少 25 GiB 磁盘，首个日语模型任务预留 8 GiB 以上可用内存。
 
 1. 准备模型目录，将 `TransWithAI/whisper-ja-1.5B-ct2` 的完整本地快照放在 `models/ja/`，含 config.json、model.bin、tokenizer.json、vocabulary.json 等。只使用受信任的模型文件。已有本地基准缓存时可直接把 MODEL_DIR 指向其 models 目录，无须重复下载。
 2. 复制 `.env.example` 为 `.env`，设置 MODEL_DIR 为宿主机模型目录。默认进程 UID/GID 为 10001:10001，需要对挂载目录有读取和遍历权限。媒体由客户端上传。

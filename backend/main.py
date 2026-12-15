@@ -163,6 +163,7 @@ def create_app(cfg=None, engine=None):
     @app.get(API + "/status")
     async def status():
         return dict(
+            headless_version=app.version,
             counts=rt.db.counts(),
             by_type=rt.db.by_type(),
             waiting=rt.db.waiting(),

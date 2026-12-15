@@ -21,6 +21,8 @@
 | GET | /tasks/{id}/artifacts/{artifact_id} | 下载当前关联的产物 |
 | DELETE | /tasks/{id} | 清理终态记录、上传副本和任务产物 |
 
+GET /status 的 headless_version 是 Headless 服务版本，与 OpenAPI 一致。GET /capabilities 的 version 是上游 WhisperJAV 引擎版本。
+
 任务列表支持 search 按文件名、任务 ID 或 client_id 子串搜索，可与 status 和 task_type 筛选组合。sort 可选 created_at、task_type、name、priority、status、stage、pipeline、model、device、language。descending 默认 true。先筛选和排序，再按 limit 和 offset 分页。
 
 状态码 401 表示未登录或密钥不正确，403 表示权限不足或拒绝跨站写入，404 表示资源不存在，409 表示当前状态或幂等键冲突，413 表示超限，415 表示请求类型不受支持，422 表示输入或参数无效。启用鉴权后，程序请求使用 `Authorization: Bearer <API Key>`，浏览器可使用登录会话。健康检查、静态界面和 API 文档可匿名访问。/healthz 检查进程，/readyz 检查设备和至少一条基本可用流水线，不能替代具体任务的依赖验证。
@@ -110,4 +112,4 @@ services:
 
 取消运行任务先进入 canceling。向进程组发送 SIGTERM，默认等待 15 秒后强制结束，进程退出后才更新为 canceled。整理产物期间不可取消。进程超时默认识别 24 小时、翻译 1 小时。重启恢复 queued，其他未确认完成的任务记为中断失败，已请求取消的任务记为取消。仅 failed 允许重试，不自动重跑。
 
-默认保留上传 7 天、失败临时目录 24 小时、产物 30 天、脱敏执行日志 14 天、任务历史 90 天。每分钟检查已结束任务，删除历史也会删除其余相关文件。数据库和工作目录必须为本实例专用，SQLite 使用本地文件系统，避免跨主机共享。备份数据库时使用 SQLite 一致性备份或先停止服务。
+默认保留上传 7 天、失败临时目录 24 小时、产物 30 天、脱敏执行日志 14 天、任务历史 90 天。任务历史须覆盖其他所有保留期限，允许相等。失败临时文件按每 24 小时一天向上取整。例如 49 小时要求历史至少保留 3 天。Web 界面会提示最少天数，服务端拒绝保存不符合规则的配置。启动时也会校验 YAML 和已保存的设置，升级前请检查这两处。每分钟检查已结束任务，删除历史也会删除其余相关文件。数据库和工作目录必须为本实例专用，SQLite 使用本地文件系统，避免跨主机共享。备份数据库时使用 SQLite 一致性备份或先停止服务。

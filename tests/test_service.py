@@ -227,6 +227,10 @@ def test_validation(client):
     assert client.get(url).status_code == 200
     assert "hidden" not in client.get(API + "/admin/settings").text
     spec = client.get("/openapi.json").json()
+    assert (
+        client.get(API + "/status").json()["headless_version"]
+        == spec["info"]["version"]
+    )
     post = spec["paths"][create]["post"]
     assert "/docs/tasks" in post["description"]
     assert "Idempotency-Key" in client.get("/docs/tasks").text
@@ -599,6 +603,26 @@ def test_settings_validation(client):
         form[group][field] = value
         assert client.put(admin, json=form).status_code == 422
         assert client.get(admin).json() == original
+
+
+@pytest.mark.parametrize(
+    "field,limit",
+    [
+        ("uploads_days", 90),
+        ("artifacts_days", 90),
+        ("logs_days", 90),
+        ("failed_temp_hours", 2160),
+    ],
+)
+def test_history_covers_files(client, field, limit):
+    form = client.get(admin).json()
+    form["retention"][field] = limit + 1
+    response = client.put(admin, json=form)
+    assert response.status_code == 422
+    assert "至少需保留 91 天" in response.text
+    assert client.get(admin).json()["revision"] == form["revision"]
+    form["retention"][field] = limit
+    assert client.put(admin, json=form).status_code == 200
 
 
 def test_live_concurrency(client):

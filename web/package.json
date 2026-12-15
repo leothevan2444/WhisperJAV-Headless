@@ -3,9 +3,12 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "tsc --noEmit && vite build && mkdir -p dist/swagger5 && cp node_modules/swagger-ui-dist/swagger-ui-bundle.js node_modules/swagger-ui-dist/swagger-ui.css node_modules/swagger-ui-dist/LICENSE node_modules/swagger-ui-dist/NOTICE dist/swagger5/"
+    "build": "tsc --noEmit && vite build && mkdir -p dist/swagger5 && cp node_modules/swagger-ui-dist/swagger-ui-bundle.js node_modules/swagger-ui-dist/swagger-ui.css node_modules/swagger-ui-dist/LICENSE node_modules/swagger-ui-dist/NOTICE dist/swagger5/ && mkdir -p dist/fontawesome && for pkg in free-solid-svg-icons fontawesome-svg-core react-fontawesome; do cp node_modules/@fortawesome/$pkg/LICENSE.txt dist/fontawesome/$pkg-LICENSE.txt; done"
   },
   "dependencies": {
+    "@fortawesome/fontawesome-svg-core": "^7.3.1",
+    "@fortawesome/free-solid-svg-icons": "^7.3.1",
+    "@fortawesome/react-fontawesome": "^3.5.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0"
   },

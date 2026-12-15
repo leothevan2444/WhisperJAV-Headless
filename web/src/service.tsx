@@ -83,6 +83,19 @@ export function ServiceEditor({
     [message, report] = useState("");
   const current = draft ?? settings;
   const { defaults: d, translation: tr, execution: x, retention: r } = current;
+  const minimumDays = Math.max(
+    r.uploads_days,
+    r.artifacts_days,
+    r.logs_days,
+    Math.ceil(r.failed_temp_hours / 24),
+  );
+  const retentionError = Object.values(r).some(
+    (value) => !Number.isSafeInteger(value) || Number(value) < 1,
+  )
+    ? "调度与存储中的保留期限必须为正整数"
+    : r.history_days < minimumDays
+      ? `任务历史至少需保留 ${minimumDays} 天，不能短于其他保留期限`
+      : "";
   const b = d.balanced;
   const providers: Record<string, Dict> = tr.providers;
   const stale = draft && draft.revision !== settings.revision;
@@ -164,7 +177,7 @@ export function ServiceEditor({
     });
   }
   async function submit() {
-    if (!draft || stale || busy) return;
+    if (!draft || stale || busy || retentionError) return;
     fail("");
     report("");
     const body = structuredClone(draft);
@@ -247,7 +260,9 @@ export function ServiceEditor({
                 failed_temp_hours: "失败临时文件（小时）",
               })}
             </div>
-            <p>删除历史记录时会一起删除该任务的文件。</p>
+            <p>
+              删除任务历史会同时清理相关文件。任务历史的保留期限须覆盖其他各项。
+            </p>
           </>
         )}
         {group === "转写默认值" && (
@@ -579,6 +594,11 @@ export function ServiceEditor({
         )}
       </fieldset>
       <div className="savebar">
+        {retentionError && (
+          <p role="alert" className="error">
+            {retentionError}
+          </p>
+        )}
         {stale && <p className="warn">配置已在其他窗口更新，请重新加载。</p>}
         {error && (
           <p role="alert" className="error">
@@ -592,7 +612,7 @@ export function ServiceEditor({
         )}
         <div className="buttons">
           <button
-            disabled={!draft || busy || !!stale}
+            disabled={!draft || busy || !!stale || !!retentionError}
             className="primary"
             onClick={submit}
           >

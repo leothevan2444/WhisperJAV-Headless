@@ -4,7 +4,15 @@ from typing import Literal
 
 import yaml
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, SecretStr, StrictBool
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PositiveInt,
+    SecretStr,
+    StrictBool,
+    model_validator,
+)
 
 
 class Strict(BaseModel):
@@ -40,6 +48,18 @@ class Retention(Strict):
     logs_days: PositiveInt = 14
     history_days: PositiveInt = 90
     failed_temp_hours: PositiveInt = 24
+
+    @model_validator(mode="after")
+    def validate_history(self):
+        minimum = max(
+            self.uploads_days,
+            self.artifacts_days,
+            self.logs_days,
+            (self.failed_temp_hours + 23) // 24,
+        )
+        if self.history_days < minimum:
+            raise ValueError(f"任务历史至少需保留 {minimum} 天，不能短于其他保留期限")
+        return self
 
 
 class Model(Strict):

@@ -43,6 +43,28 @@ with tempfile.TemporaryDirectory() as tmp:
             assert docs.locator(".swagger-ui .opblock").count() >= 15
             docs.locator('a[href="/docs/tasks"]').first.wait_for()
             docs.close()
+            version = page.request.get(page.url + "openapi.json").json()["info"][
+                "version"
+            ]
+            engine = page.request.get(page.url + "api/v1/capabilities").json()[
+                "version"
+            ]
+            expect(page.locator("header strong small")).to_have_text(
+                "Headless v" + version
+            )
+            upstream = page.locator("footer a.upstream")
+            expect(upstream).to_have_text("基于 WhisperJAV " + engine)
+            expect(upstream).to_have_attribute(
+                "href", "https://github.com/meizhong986/WhisperJAV"
+            )
+            expect(upstream).to_have_attribute("target", "_blank")
+            expect(page.locator("footer")).to_contain_text("未启用鉴权")
+            expect(page.locator(".readiness")).to_have_text("服务已就绪")
+            marker = root / "models" / "ja" / "model.bin"
+            marker.unlink()
+            expect(page.locator(".readiness")).to_have_text("服务未就绪", timeout=8000)
+            marker.touch()
+            expect(page.locator(".readiness")).to_have_text("服务已就绪", timeout=8000)
 
             def click(name):
                 page.get_by_role("button", name=name, exact=True).click()
@@ -51,12 +73,28 @@ with tempfile.TemporaryDirectory() as tmp:
                 page.get_by_label(name, exact=True).fill("test password")
 
             def reveal():
-                click("显示")
+                click("显示 API Key")
                 value = page.get_by_label("API Key", exact=True).input_value()
-                click("隐藏")
+                field = page.locator(".keybox input")
+                assert field.evaluate(
+                    "el => el.scrollWidth <= el.clientWidth && el.clientWidth < 450"
+                )
+                click("复制 API Key")
+                expect(page.get_by_text("已复制", exact=True)).to_be_visible()
+                page.set_viewport_size({"width": 375, "height": 800})
+                assert page.locator(".keybox").evaluate(
+                    "el => el.scrollWidth <= el.clientWidth && el.offsetHeight < 40"
+                )
+                page.set_viewport_size({"width": 1280, "height": 720})
+                click("隐藏 API Key")
+                expect(field).to_have_count(0)
                 return value
 
+            expect(page.locator('nav svg[data-icon="plus"]')).to_be_visible()
+            expect(page.locator('nav svg[data-icon="language"]')).to_be_visible()
             click("服务设置")
+            assert page.locator("header .logo").evaluate("img => img.naturalWidth > 0")
+            expect(page.locator('aside svg[data-icon="signal"]')).to_have_count(1)
             click("启用鉴权")
             fill("新 Web 密码")
             fill("确认 Web 密码")
@@ -64,11 +102,29 @@ with tempfile.TemporaryDirectory() as tmp:
             old = reveal()
             click("关闭窗口")
             click("退出")
+            expect(page.locator(".login h1")).to_have_text("WhisperJAV Headless")
+            expect(page.locator(".login h1 + p")).to_have_text("Web UI")
             fill("Web 访问密码")
             click("登录")
+            expect(page.locator("footer")).to_contain_text("已登录")
+            expect(page.locator("footer [title]")).to_have_count(0)
             click("服务设置")
             assert reveal() == old
             click("服务配置")
+            save = page.get_by_role("button", name="保存配置", exact=True)
+            artifacts = page.get_by_label("字幕产物（天）")
+            artifacts.fill("91")
+            expect(save).to_be_disabled()
+            expect(page.get_by_role("alert")).to_contain_text("至少需保留 91 天")
+            artifacts.fill("30")
+            hours = page.get_by_label("失败临时文件（小时）")
+            hours.fill("2161")
+            click("转写默认值")
+            expect(save).to_be_disabled()
+            click("调度与存储")
+            hours.fill("2160")
+            expect(save).to_be_enabled()
+            hours.fill("24")
             page.get_by_label("CPU 最大并发", exact=True).fill("3")
             click("转写默认值")
             page.get_by_label("默认字幕格式").select_option("both")
@@ -101,6 +157,16 @@ with tempfile.TemporaryDirectory() as tmp:
             click("确认关闭鉴权")
             page.get_by_text("启用鉴权", exact=True).wait_for()
             click("ASR 引擎选项")
+            engines = page.locator(".engines")
+            expect(engines.locator(".engine-row")).to_have_count(6)
+            assert engines.evaluate("el => el.offsetHeight < 320")
+            engines.locator(".engine-row").first.click()
+            expect(engines.locator(".model-head").first).to_be_visible()
+            engines.locator(".engine-options summary").first.click()
+            expect(engines.locator(".option-row").first).to_be_visible()
+            page.set_viewport_size({"width": 375, "height": 800})
+            assert engines.evaluate("el => el.scrollWidth <= el.clientWidth")
+            page.set_viewport_size({"width": 1280, "height": 720})
             page.keyboard.press("Escape")
             page.get_by_text("服务已就绪", exact=False).wait_for()
             page.locator("nav").get_by_text("提交任务").click()
@@ -131,6 +197,8 @@ with tempfile.TemporaryDirectory() as tmp:
             expect(page.locator("tbody tr")).to_have_count(1)
             page.locator("tbody tr").first.click()
             page.set_viewport_size({"width": 375, "height": 800})
+            expect(page.locator("header strong small")).to_be_visible()
+            expect(upstream).to_be_visible()
             assert page.locator("aside button").evaluate_all(
                 "items=>items.every(el=>el.scrollWidth<=el.clientWidth)"
             )
