@@ -36,6 +36,7 @@ with tempfile.TemporaryDirectory() as tmp:
             page = browser.new_page()
             page.set_default_timeout(12000)
             page.goto("http://127.0.0.1:" + str(sock.getsockname()[1]))
+            assert page.title() == "WhisperJAV Headless"
             docs = browser.new_page()
             docs.goto(page.url + "docs")
             docs.locator(".swagger-ui .opblock").first.wait_for(timeout=12000)
