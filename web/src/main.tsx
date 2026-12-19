@@ -563,13 +563,78 @@ function languages(t: Dict) {
     (t.task_type === "translate" || tr.enabled ? " → " + text(tr.target) : "")
   );
 }
+function duration(value?: number | null) {
+  if (value == null) return "—";
+  const seconds = Math.floor(value);
+  return [
+    Math.floor(seconds / 3600),
+    Math.floor(seconds / 60) % 60,
+    seconds % 60,
+  ]
+    .map((n) => String(n).padStart(2, "0"))
+    .join(":");
+}
 function progress(t: Dict) {
+  const p = t.progress,
+    asr = p.transcription ?? p,
+    tr = p.translation;
+  if (t.stage === "transcribing" && asr.total_scenes)
+    return text(t.stage) + " · " + asr.current_scene + "/" + asr.total_scenes;
+  if (t.stage === "translating" && tr?.total_lines)
+    return text(t.stage) + " · " + tr.completed_lines + "/" + tr.total_lines;
+  return text(t.stage);
+}
+function TaskProgress({ task: t }: { task: Dict }) {
+  const p = t.progress;
+  const phases: [string, Dict][] = [];
+  if (p.transcription) phases.push(["转写", p.transcription]);
+  if (p.translation) phases.push(["翻译", p.translation]);
+  if (!phases.length)
+    phases.push([t.task_type === "translate" ? "翻译" : "转写", p]);
   return (
-    text(t.stage) +
-    (t.progress.total_scenes
-      ? " · " + t.progress.current_scene + "/" + t.progress.total_scenes
-      : "")
+    <div className="meters">
+      {phases.map(([name, phase]) => {
+        const percent = phase.percent ?? (t.status === "queued" ? 0 : null);
+        const label = percent == null ? "—" : percent + "%";
+        return (
+          <span
+            key={name}
+            role="progressbar"
+            aria-label={name}
+            aria-valuenow={percent ?? undefined}
+            aria-valuetext={percent == null ? "暂无进度" : label}
+            className={percent === 100 ? "finished" : ""}
+          >
+            <i style={{ width: (percent ?? 0) + "%" }} />
+            <span>
+              {phases.length > 1 ? name + " " : ""}
+              {label}
+            </span>
+          </span>
+        );
+      })}
+    </div>
   );
+}
+function metrics(p: Dict) {
+  const a = p.transcription,
+    tr = p.translation;
+  return {
+    已耗时: duration(p.elapsed_seconds),
+    阶段预计剩余: p.eta_seconds == null ? "—" : "约 " + duration(p.eta_seconds),
+    ...(a && { 转写进度: a.percent == null ? "—" : a.percent + "%" }),
+    ...(a?.total_scenes && {
+      场景序号: a.current_scene + " / " + a.total_scenes,
+    }),
+    ...(a?.total_seconds != null && {
+      已处理场景时长:
+        duration(a.processed_seconds) + " / " + duration(a.total_seconds),
+    }),
+    ...(tr && { 翻译进度: tr.percent == null ? "—" : tr.percent + "%" }),
+    ...(tr?.total_lines && {
+      已翻译字幕: tr.completed_lines + " / " + tr.total_lines + " 条",
+    }),
+  };
 }
 function Modal({
   title,
@@ -738,6 +803,8 @@ const columns = [
   ["task_type", "类型"],
   ["status", "状态"],
   ["stage", "处理阶段"],
+  ["progress", "进度"],
+  ["elapsed", "已耗时"],
   ["pipeline", "流水线"],
   ["model", "模型"],
   ["language", "语言"],
@@ -798,6 +865,8 @@ function Info({
       </div>
       <dl>
         {Object.entries({
+          当前阶段: progress(t),
+          ...metrics(t.progress),
           "任务 ID": t.id,
           任务类型: text(t.task_type),
           ...(t.source_task_id && { "来源任务 ID": t.source_task_id }),
@@ -824,7 +893,6 @@ function Info({
             q.output.format,
           开始时间: when(t.started_at),
           结束时间: when(t.ended_at),
-          当前阶段: progress(t),
         }).map(([k, v]) => (
           <div key={k}>
             <dt>{k}</dt>
@@ -1188,30 +1256,36 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
             <table aria-label="任务列表">
               <thead>
                 <tr>
-                  {columns.map(([k, title]) => (
-                    <th
-                      key={k}
-                      aria-sort={
-                        sort === k
-                          ? desc
-                            ? "descending"
-                            : "ascending"
-                          : "none"
-                      }
-                    >
-                      <button
-                        onClick={() => {
-                          order(k);
-                          direction(k === sort ? !desc : false);
-                          offset(0);
-                          select("");
-                        }}
-                      >
+                  {columns.map(([k, title]) =>
+                    ["progress", "elapsed"].includes(k) ? (
+                      <th key={k} className="metric">
                         {title}
-                        {sort === k && <Icon name={desc ? "down" : "up"} />}
-                      </button>
-                    </th>
-                  ))}
+                      </th>
+                    ) : (
+                      <th
+                        key={k}
+                        aria-sort={
+                          sort === k
+                            ? desc
+                              ? "descending"
+                              : "ascending"
+                            : "none"
+                        }
+                      >
+                        <button
+                          onClick={() => {
+                            order(k);
+                            direction(k === sort ? !desc : false);
+                            offset(0);
+                            select("");
+                          }}
+                        >
+                          {title}
+                          {sort === k && <Icon name={desc ? "down" : "up"} />}
+                        </button>
+                      </th>
+                    ),
+                  )}
                 </tr>
               </thead>
               <tbody>
@@ -1257,6 +1331,10 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
                       )}
                     </td>
                     <td title={progress(t)}>{progress(t)}</td>
+                    <td>
+                      <TaskProgress task={t} />
+                    </td>
+                    <td>{duration(t.progress.elapsed_seconds)}</td>
                     <td>{t.effective.pipeline ?? "—"}</td>
                     <td
                       title={t.effective.model ?? t.request.translation.model}

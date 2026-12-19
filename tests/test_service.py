@@ -274,12 +274,16 @@ def test_translation(client):
     )
     t = wait(client, submit(client, q))
     assert t["error"] == "translation_incomplete" and t["translation_retry"]
+    assert t["progress"]["transcription"]["percent"] == 100
+    assert t["progress"]["translation"]["percent"] == 50
     assert [a["partial"] for a in t["artifacts"]] == [False, False, True, True]
     client.app.state.runtime.cfg.translation.providers["demo"].rate_limit = 17
     assert client.post(url + "/" + t["id"] + "/retry").status_code == 202
     t = wait(client, t)
     assert t["status"] == "succeeded" and t["attempt"] == 2
     assert [a["attempt"] for a in t["artifacts"]] == [1, 1, 2, 2]
+    assert t["progress"]["translation"]["percent"] == 100
+    assert t["progress"]["transcription"]["percent"] == 100
 
 
 @pytest.mark.parametrize(
@@ -800,6 +804,8 @@ def test_shared_queue(client):
             break
         time.sleep(0.05)
     assert info["status"] == "queued" and info["started_at"]
+    assert info["progress"]["transcription"]["percent"] == 100
+    assert info["progress"]["translation"]["percent"] is None
     a = submit(client, {"client_id": "slow"})
     wait(client, a, ["running"])
     b = submit(client)
@@ -1166,3 +1172,98 @@ def test_legacy_translation_destination(client, monkeypatch, changed):
         assert result["error"] == "translation_config_changed"
     else:
         assert result["status"] == "succeeded"
+
+
+def test_live_scene_progress(client):
+    task = submit(client, dict(client_id="scenes"))
+    link = url + "/" + task["id"]
+    for _ in range(80):
+        info = client.get(link).json()
+        p = info["progress"]
+        if p["percent"] == 50:
+            break
+        time.sleep(0.05)
+    assert p["transcription"]["current_scene"] == 3 and p["percent"] == 50
+    assert p["elapsed_seconds"] >= 1 and p["eta_seconds"] is None
+    assert client.get(url).json()["items"][0]["progress"]["percent"] == 50
+    assert client.post(link + "/cancel").status_code == 200
+    assert wait(client, task)["progress"]["transcription"]["percent"] == 50
+
+
+def test_weighted_progress(tmp_path):
+    import asyncio
+    from unittest.mock import Mock
+
+    from backend.progress import Reporter, initial
+
+    root = tmp_path / "temp" / "engine"
+    root.mkdir(parents=True)
+    for i, n in enumerate([2, 6, 2]):
+        with wave.open(str(root / f"file_scene_{i:04}.wav"), "wb") as audio:
+            audio.setparams((1, 2, 8000, 0, "NONE", ""))
+            audio.writeframes(bytes(16000 * n))
+    t = dict(
+        task_type="transcribe",
+        request={"translation": {"enabled": False}},
+        stage="transcribing",
+        status="running",
+    )
+    t["progress"] = initial(t, "queued")
+    db = Mock()
+
+    async def run():
+        reporter = Reporter(db, t, tmp_path, None)
+        await reporter.line("Transcribing: [--] 1/3 [33%]")
+        reporter.start -= 8
+        await reporter.line("Transcribing: [=-] 2/3 [66%]")
+        assert t["progress"]["eta_seconds"] == 32
+        await reporter.line("Transcribing: [==] 3/3 [100%]")
+        await reporter.line("Transcribing: [==] 4/3 [100%]")
+        reporter.close()
+
+    asyncio.run(run())
+    part = t["progress"]["transcription"]
+    assert (
+        part["processed_seconds"] == 8
+        and part["total_seconds"] == 10
+        and part["percent"] == 80
+    )
+    db.save_progress.assert_called_once()
+
+
+def test_batch_events_are_not_success_counts(capsys):
+    from types import SimpleNamespace as Row
+
+    from backend.translation_policy import batch_counter
+
+    report = batch_counter("marker", 3)
+    batch = Row(originals=[Row(number=1), Row(number=2)], translated=[])
+    report(None, batch)
+    batch.translated = [
+        Row(number=1, text="ok"),
+        Row(number=2, text=" "),
+        Row(number=9, text="other"),
+    ]
+    report(None, batch)
+    report(None, batch)
+    assert capsys.readouterr().out.split() == [
+        "marker",
+        "0/3",
+        "marker",
+        "1/3",
+        "marker",
+        "1/3",
+    ]
+
+
+def test_eta_expires_between_samples():
+    from datetime import datetime, timedelta, timezone
+
+    from backend.progress import snapshot
+
+    t = dict(
+        started_at=(datetime.now(timezone.utc) - timedelta(seconds=90)).isoformat(),
+        progress=dict(elapsed_seconds=30, eta_seconds=20),
+    )
+    assert snapshot(t)["progress"]["eta_seconds"] is None
+    assert t["progress"]["elapsed_seconds"] >= 90

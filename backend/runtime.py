@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import signal
 import tempfile
@@ -14,6 +15,7 @@ from pathlib import Path
 
 from .engine import Engine, config_ref, key, provider_ref, usable
 from .files import cues, publish, validate
+from .progress import SCENE, Reporter
 from .schema import TranslateOptions, require
 from .store import FINAL, Store
 
@@ -223,6 +225,11 @@ class Runtime:
         )
         for k in ("HOME", "TMPDIR"):
             Path(env[k]).mkdir(exist_ok=True)
+        token = secrets.token_hex(16) if params else None
+        if token:
+            env["HEADLESS_PROGRESS_TOKEN"] = token
+        reporter = Reporter(self.db, t, path, token)
+        track = args[1:3] != [worker, "vtt"]
         proc = await asyncio.create_subprocess_exec(
             *args,
             env=env,
@@ -242,49 +249,29 @@ class Runtime:
                 # Do not persist arbitrary upstream text, subtitle fragments or secrets.
                 tail = ""
                 while chunk := await proc.stdout.read(4096):
-                    tail = (tail + chunk.decode(errors="replace"))[-8192:]
-                    if "TRANSLATION INCOMPLETE" in tail:
+                    data = tail + chunk.decode(errors="replace")
+                    if "TRANSLATION INCOMPLETE" in data:
                         incomplete = True
-                    parts = re.split("[\r\n]", tail)
-                    tail = parts.pop()
-                    for line in parts:
-                        if params or t["status"] != "running":
-                            continue
-                        stage = next(
-                            (
-                                s
-                                for word, s in [
-                                    ("Extracting the audio", "extracting"),
-                                    ("Audio ready", "scene_detection"),
-                                    (
-                                        "Starting auditok scene detection",
-                                        "scene_detection",
-                                    ),
-                                    ("Initializing ASR model", "loading_model"),
-                                    ("Transcribing", "transcribing"),
-                                    ("Post-processing", "postprocessing"),
-                                ]
-                                if word in line
-                            ),
-                            None,
-                        )
-                        match = re.search(r"Transcribing:.*?\]\s*(\d+)/(\d+)", line)
-                        progress = {"percent": None}
-                        if match:
-                            progress.update(
-                                current_scene=int(match[1]), total_scenes=int(match[2])
-                            )
-                        if stage and (
-                            stage != t["stage"] or (match and progress != t["progress"])
-                        ):
-                            self.db.set(t, "running", stage, progress=progress)
-                            print(stage, progress, file=f, flush=True)
+                    parts = re.split("[\r\n]", data)
+                    tail = parts.pop()[-8192:]
+                    if track:
+                        before = t["stage"]
+                        for line in parts:
+                            await reporter.line(line)
+                        # WhisperJAV flushes CR-prefixed counters without a newline.
+                        if not params and SCENE.search(tail):
+                            await reporter.line(tail)
+                        if before != t["stage"]:
+                            print(t["stage"], t["progress"], file=f, flush=True)
+                if tail and track:
+                    await reporter.line(tail)
                 t["exit_code"] = await proc.wait()
                 print(t["stage"], t["exit_code"], file=f)
             if proc.returncode:
                 raise Failure("translation_failed" if params else "engine_failed")
             return incomplete
         finally:
+            reporter.close()
             if proc.returncode is None:
                 try:
                     os.killpg(proc.pid, signal.SIGTERM)
@@ -405,18 +392,30 @@ class Runtime:
         shutil.copyfile(original, src)
         out = self.attempt(t) / "output" / "translated.srt"
         params = self.translation_params(tr, p, t["effective"]["language"])
+        total = len(cues(src))
+        tr_progress = t["progress"]["translation"]
+        tr_progress.update(total_lines=total, percent=0)
+        self.db.save_progress(t)
         incomplete = await self.execute(
             t, [self.engine.python, worker, "translate", str(src), str(out)], params
         )
-        if not out.is_file() or not cues(out):
+        count = len(cues(out)) if out.is_file() else 0
+        if not count:
             raise Failure("translation_missing")
-        incomplete = incomplete or len(cues(out)) < len(cues(src))
+        incomplete = incomplete or count < total
+        if incomplete:
+            done = min(count, total, tr_progress["completed_lines"])
+            tr_progress.update(
+                completed_lines=done,
+                percent=min(99.9, round(100 * done / max(total, 1), 1)),
+            )
         self.db.set(t, "running", "finalizing")
         if incomplete:
             t["warnings"].append("translation_incomplete")
         await self.export(t, out, "translation", incomplete)
         if incomplete:
             raise Failure("translation_incomplete")
+        tr_progress.update(percent=100, completed_lines=total)
 
     async def recognize(self, t):
         e = t["effective"]
@@ -441,6 +440,12 @@ class Runtime:
         if p:
             await self.export(t, p, "original")
             shutil.copyfile(p, self.originals(t))
+        part = t["progress"]["transcription"]
+        part.update(
+            percent=100,
+            current_scene=part["total_scenes"],
+            processed_seconds=part["total_seconds"],
+        )
         if t["request"]["translation"]["enabled"]:
             if not p:
                 raise Failure("nothing_to_translate")
@@ -461,7 +466,7 @@ class Runtime:
                     await self.translate(t)
                 elif not await self.recognize(t):
                     return
-                self.db.set(t, "succeeded", "completed", progress={"percent": 100})
+                self.db.set(t, "succeeded", "completed")
         except asyncio.CancelledError:
             if t["status"] == "canceling":
                 self.db.set(t, "canceled", "canceled")

@@ -225,6 +225,10 @@ with tempfile.TemporaryDirectory() as tmp:
             page.get_by_text("加入队列").click()
             assert page.evaluate("window.fields") == ["file"]
             page.locator(".badge.succeeded").wait_for()
+            expect(page.get_by_role("progressbar", name="转写")).to_have_attribute(
+                "aria-valuenow", "100"
+            )
+            expect(page.get_by_role("columnheader", name="已耗时")).to_be_visible()
             with page.expect_download() as info:
                 page.get_by_text("original.ja.srt", exact=False).click()
             assert "hello" in info.value.path().read_text()
@@ -240,6 +244,9 @@ with tempfile.TemporaryDirectory() as tmp:
             page.get_by_label("Temperature").fill("0")
             click("加入队列")
             page.get_by_text("translation.fr.srt", exact=False).wait_for()
+            expect(page.get_by_role("progressbar", name="翻译")).to_have_attribute(
+                "aria-valuenow", "100"
+            )
             page.locator("nav").get_by_text("提交任务").click()
             click("字幕翻译")
             page.get_by_text("自定义翻译参数", exact=False).click()
@@ -301,6 +308,20 @@ with tempfile.TemporaryDirectory() as tmp:
             click("清理任务")
             click("确认清理任务")
             page.get_by_text("没有匹配的任务").wait_for()
+            page.set_viewport_size({"width": 1280, "height": 720})
+            search.fill("")
+            page.locator("nav").get_by_text("提交任务").click()
+            page.get_by_label("音频或视频").set_input_files(str(root / "demo.wav"))
+            page.get_by_label("目标字幕").select_option("原文 + 译文")
+            click("加入队列")
+            row = page.locator("tbody tr[aria-selected=true]")
+            expect(row.get_by_role("progressbar", name="转写")).to_have_attribute(
+                "aria-valuenow", "100", timeout=12000
+            )
+            expect(row.get_by_role("progressbar", name="翻译")).to_have_attribute(
+                "aria-valuenow", "100", timeout=12000
+            )
+            expect(page.get_by_text("已翻译字幕", exact=True)).to_be_visible()
             browser.close()
     finally:
         server.should_exit = True

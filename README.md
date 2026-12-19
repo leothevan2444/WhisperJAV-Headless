@@ -64,6 +64,8 @@ curl -f -H "$auth" "$api/tasks/$id/artifacts/$artifact" -o subtitle.srt
 
 启用字幕翻译服务后，可用 `curl -H "$auth" -F file=@example.srt "$api/translate"` 上传字幕，或用 `curl -H "$auth" -X POST "$api/tasks/$id/translate"` 翻译已完成的转写结果。两者都会产生新任务并把字幕发送给已配置的供应商。
 
+任务列表分别显示转写与翻译进度，任务详情可查看已处理的场景时长、字幕条数、当次耗时和当前阶段预计剩余时间。进度随场景或批次更新，缺少可靠数据时显示「—」。
+
 更多说明见 [配置、模型与任务生命周期](docs/operations.md) 和 [测试结果及复现](docs/validation.md)。
 
 ## 默认行为

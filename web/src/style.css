@@ -271,7 +271,7 @@ table {
   border-spacing: 0;
   table-layout: fixed;
   width: 100%;
-  min-width: 1170px;
+  min-width: 1460px;
   font-variant-numeric: tabular-nums;
 }
 thead {
@@ -302,11 +302,11 @@ th:nth-child(2) {
 th:nth-child(4) {
   width: 150px;
 }
-th:nth-child(6) {
-  width: 165px;
-}
-th:nth-child(9),
 th:nth-child(8) {
+  width: 140px;
+}
+th:nth-child(11),
+th:nth-child(10) {
   width: 72px;
 }
 th:last-child {
@@ -721,7 +721,8 @@ summary {
 .provider .grid {
   margin-top: 5px;
 }
-.provider summary, .submit summary {
+.provider summary,
+.submit summary {
   overflow-wrap: anywhere;
 }
 .editor .savebar {
@@ -770,6 +771,39 @@ footer {
 .tuning .grid {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
-th:nth-child(7) {
-  width: 156px;
+th:nth-child(9) {
+  width: 132px;
+}
+
+th.metric {
+  text-align: center;
+}
+th:nth-child(5) {
+  width: 180px;
+}
+.meters {
+  display: flex;
+  gap: 4px;
+}
+.meters > span {
+  flex: 1;
+  position: relative;
+  background: #eef2f5;
+  border: 1px solid #b6c4d0;
+  border-radius: 2px;
+  color: #17324a;
+  text-align: center;
+  font-size: 12px;
+  line-height: 17px;
+}
+.meters i {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: #9cd0f8;
+}
+.meters .finished i {
+  background: #ade1ba;
+}
+.meters span span {
+  position: relative;
 }

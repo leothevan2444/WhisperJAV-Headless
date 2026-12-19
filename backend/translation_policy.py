@@ -1,6 +1,7 @@
 """Provider policy inside one short-lived translation worker."""
 
 import fcntl
+import os
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -22,12 +23,40 @@ def pace(path: Path, rpm: int):
         file.flush()
 
 
+def batch_counter(token, total):
+    completed = set()
+
+    def report(sender, batch, **kwargs):
+        # Repeated attempts for the same source lines replace the previous result.
+        ids = {line.number for line in batch.originals}
+        completed.difference_update(ids)
+        completed.update(
+            line.number
+            for line in batch.translated
+            if line.number in ids and (line.text or "").strip()
+        )
+        print(f"\n{token} {len(completed)}/{total}", flush=True)
+
+    return report
+
+
 @contextmanager
 def provider_policy(params):
     import httpx
     from PySubtrans.Providers.Clients.CustomClient import CustomClient
+    from PySubtrans.SubtitleTranslator import SubtitleTranslator
     from PySubtrans.TranslationClient import TranslationClient
     from whisperjav.translate import providers
+
+    translate = SubtitleTranslator.TranslateSubtitles
+    token = os.environ.pop("HEADLESS_PROGRESS_TOKEN", None)
+
+    def track(client, subtitles):
+        if not token or not subtitles:
+            return translate(client, subtitles)
+        report = batch_counter(token, subtitles.linecount)
+        with client.events.batch_translated.connected_to(report, client):
+            return translate(client, subtitles)
 
     retries = params.pop("max_retries")
     rpm = params.pop("rate_limit")
@@ -54,6 +83,7 @@ def provider_policy(params):
         patch.object(
             providers, "missing_model_line_once", lambda *args, **kwargs: None
         ),
+        patch.object(SubtitleTranslator, "TranslateSubtitles", track),
         patch.object(CustomClient, "_generate_request_body", sampling),
         patch.object(TranslationClient, "max_retries", property(lambda self: retries)),
         patch.object(httpx.HTTPTransport, "handle_request", limited),

@@ -7,6 +7,7 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, event
 
+from .progress import elapsed, initial
 from .schema import require
 
 FINAL = {"failed", "succeeded", "canceled"}
@@ -183,7 +184,7 @@ class Store:
                 started_at=None,
                 ended_at=None,
                 exit_code=None,
-                progress={"percent": None},
+                progress=initial(t, stage),
             )
         if status in FINAL:
             t["ended_at"] = ts
@@ -191,9 +192,18 @@ class Store:
             t["queued_at"] = ts
         if status == "running" and not t["started_at"]:
             t["started_at"] = ts
-        if stage != t.get("stage"):
-            t["progress"] = {"percent": None}
+        if status == "running" and "elapsed_seconds" not in t["progress"]:
+            t["progress"] = initial(t, t["stage"])
+        p = t["progress"]
+        if stage != t.get("stage") or status != "running":
+            p["eta_seconds"] = None
+        p["percent"] = 100 if status == "succeeded" else None
+        if stage in ("transcribing", "translating") and status == "running":
+            p["percent"] = p.get(
+                "translation" if stage == "translating" else "transcription", {}
+            ).get("percent")
         t.update(kw, status=status, stage=stage)
+        elapsed(t)
         c.exec_driver_sql(
             "UPDATE tasks SET status=?,queued_at=?,ended_at=?,body=? WHERE id=?",
             (status, t["queued_at"], t["ended_at"], dump(t), t["id"]),
@@ -243,6 +253,18 @@ class Store:
     def set(self, t, status, stage, **kw):
         with self.db.begin() as c:
             self.write(c, t, status, stage, **kw)
+
+    def save_progress(self, t):
+        # Keep frequent samples out of event history and artifact rewrites.
+        p = t["progress"]
+        p["percent"] = p[
+            "translation" if t["stage"] == "translating" else "transcription"
+        ]["percent"]
+        with self.db.begin() as c:
+            c.exec_driver_sql(
+                "UPDATE tasks SET body=? WHERE id=? AND status='running'",
+                (dump(elapsed(t)), t["id"]),
+            )
 
     def claim(self, t, status, stage):
         with self.db.begin() as c:

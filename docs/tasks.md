@@ -181,6 +181,31 @@ id=$(jq -er '.id' <<<"$result")
 
 ## 5. 重发、查询与下载
 
+### 分阶段进度
+
+GET /tasks 和 GET /tasks/{id} 的 progress 自 v0.6.0 起按阶段返回。建议每 3 秒轮询一次。下例为转写已结束、字幕翻译进行中的任务。
+
+```json
+{
+  "percent": 50,
+  "elapsed_seconds": 127,
+  "eta_seconds": 12,
+  "transcription": {
+    "percent": 100, "current_scene": 3, "total_scenes": 3,
+    "processed_seconds": 48, "total_seconds": 48
+  },
+  "translation": {"percent": 50, "completed_lines": 15, "total_lines": 30}
+}
+```
+
+- 只返回任务需要的阶段。percent 表示当前识别或翻译阶段的百分比，任务成功时为 100，其他无可靠比例的状态为 null。组合任务进入翻译时按翻译进度重新计数，转写结果保留在 transcription。判断任务是否成功应读取 status。
+- current_scene 是正在处理的场景序号。优先按已处理的切片时长占全部切片时长的比例计算，时长以秒为单位，可能不含静音。切片不可读时按已处理场景数计算。Balanced、Fast、Fidelity、Transformers 会间歇报告场景，单场景可能直接从 0 跳到 100。Faster 和 Qwen 缺少可靠计数时只显示阶段。
+- completed_lines 统计已得到非空译文的字幕条数，同一条重试不会重复计数。转写及翻译各阶段在产物校验和处理结束后才显示 100%。部分译文请检查 error 和 artifacts。
+- elapsed_seconds 从本次尝试首次运行开始计算，包含转写完毕后等待翻译的时间。仅重试翻译时保留已完成的转写进度。eta_seconds 仅估算当前阶段，至少观测 5 秒并取得有效进展后才有值。估算过期或样本不足时为 null。
+- 普通进度采样最多每秒写入一次，阶段切换立即记录。/events 记录阶段变化，完整进度请读取任务列表或详情。升级前的历史任务可能缺少分阶段字段。
+
+### 任务查询和重发
+
 GET /tasks?task_type=translate&status=queued 可组合筛选。GET /status 中 counts 按状态计数，by_type 按任务类型计数，waiting、active、limits 分别表示各类槽位的等待数、占用数和上限，缺省计数为零。转写附带字幕翻译只算一项转写任务，等待翻译时 status 为 queued、stage 为 waiting_translation。
 
 - Idempotency-Key 为可选请求头，长度 1–200。服务按校验后的请求对象计算摘要。摘要区分提交入口。上传时还包含文件内容和小写扩展名，追加翻译时包含来源任务 ID。同键同请求返回原任务，仍是 202，即使它已经完成或失败。不同参数可能导致 409，包括显式指定某些默认值。删除任务后键释放。

@@ -28,6 +28,8 @@ try:
         time.sleep(1)
     print(data["status"], data["error"], data["warnings"], data["stage"], flush=True)
     assert data["status"] == "succeeded" and len(data["artifacts"]) == 2
+    print(data["progress"], flush=True)
+    assert data["progress"]["transcription"]["percent"] == 100
     for a in data["artifacts"]:
         assert len(api("tasks/" + t["id"] + "/artifacts/" + a["id"])) == a["size"]
         assert a["name"] == "original.ja." + a["format"]

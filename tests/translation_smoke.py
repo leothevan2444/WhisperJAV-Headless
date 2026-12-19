@@ -158,6 +158,13 @@ try:
             time.sleep(1)
         print(code, t["status"], t["error"], len(requests), flush=True)
         assert t["status"] == "succeeded", t["error"]
+        events = api(path + "/events")
+        assert any(
+            e["stage"] == "finalizing"
+            and e["progress"]["translation"]["completed_lines"] == 2
+            for e in events
+        ), events
+        assert t["progress"]["translation"]["percent"] == 100
         (a,) = t["artifacts"]
         assert a["name"] == f"translation.{code}.srt" and not a["partial"]
         text = api(path + "/artifacts/" + a["id"]).decode("utf-8-sig")

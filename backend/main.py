@@ -19,6 +19,7 @@ from starlette.datastructures import UploadFile
 
 from . import admin, auth
 from .files import AUDIO, VIDEO, inspect, normalize_subtitle
+from .progress import snapshot
 from .runtime import Runtime
 from .schema import (
     AppendTranslation,
@@ -117,7 +118,7 @@ def create_app(cfg=None, engine=None):
     rt = None
     app = FastAPI(
         title="WhisperJAV Headless",
-        version="0.5.1",
+        version="0.6.0",
         lifespan=lifetime,
         docs_url=None,
         redoc_url=None,
@@ -332,7 +333,9 @@ def create_app(cfg=None, engine=None):
             if not keep:
                 shutil.rmtree(folder, ignore_errors=True)
 
-    @app.get(API + "/tasks")
+    @app.get(
+        API + "/tasks", description="进度字段与阶段估时见 [调用指南](/docs/tasks)。"
+    )
     async def listing(
         status: str | None = None,
         task_type: TaskType | None = None,
@@ -348,9 +351,12 @@ def create_app(cfg=None, engine=None):
         total, tasks = rt.db.tasks(
             status, limit, offset, search, sort, descending, task_type
         )
-        return dict(total=total, items=tasks)
+        return dict(total=total, items=[snapshot(t) for t in tasks])
 
-    @app.get(API + "/tasks/{id}")
+    @app.get(
+        API + "/tasks/{id}",
+        description="progress 分别报告转写和翻译进度，详见 [调用指南](/docs/tasks)。",
+    )
     async def detail(id: str):
         t = rt.db.get(id)
         events = rt.db.related(id, "events")
@@ -362,7 +368,7 @@ def create_app(cfg=None, engine=None):
                 datetime.fromisoformat(b["at"]) - datetime.fromisoformat(a["at"])
             ).total_seconds()
             durations[a["stage"]] = round(durations.get(a["stage"], 0) + seconds, 3)
-        return t | dict(
+        return snapshot(t) | dict(
             stage_seconds=durations,
             attempts=rt.db.related(id, "attempts"),
             input_available=rt.input_available(t),
