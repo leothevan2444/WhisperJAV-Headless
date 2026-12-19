@@ -475,6 +475,15 @@ with tempfile.TemporaryDirectory() as tmp:
             page.get_by_label("字幕格式").select_option("srt")
             click("加入队列")
             expect(rows).to_have_count(3)
+            click("服务设置")
+            click("Webhook")
+            page.get_by_label("目标名称").fill("local")
+            page.get_by_label("接收地址").fill("http://127.0.0.1:1/synthetic")
+            page.get_by_label("签名密钥").fill("local-test-secret")
+            click("保存目标")
+            click("local · 停用")
+            expect(page.get_by_label("签名密钥")).to_have_value("")
+            page.keyboard.press("Escape")
             browser.close()
     finally:
         server.should_exit = True

@@ -262,3 +262,23 @@ done
 - POST /tasks/{id}/resubmit 从已结束任务复用保留的上传文件，支持 Idempotency-Key。无请求体时沿用原请求，传 JSON 时按原任务种类接受完整的转写或字幕翻译参数，省略的参数按当前服务配置解析。标签默认继承，传空数组清除。返回 202 和新任务，source_task_id 指向来源。上传目录须支持硬链接，原任务删除后新输入仍有效。统计目录占用时共享文件可能重复计数。
 - GET /tasks 的 task_id、client_id 是精确筛选条件，可与其他筛选叠加。
 - Web 界面支持一次选择同类文件或拖入任务列表，按顺序逐个上传。批量上传期间显示单文件进度，部分失败时仅重试失败项。表头边界支持拖动调整和双击适配当前页内容，右键表头选择显示列。多选后可批量增删标签。选中项的媒体时长仅合计已知部分。
+
+### Webhook 通知（v0.10.0）
+
+管理员在「服务设置 → Webhook」建立目标，或 GET /admin/webhooks 查看配置及最近 100 条投递，PUT /admin/webhooks 创建或更新，DELETE /admin/webhooks/{name} 移除。保存示例（secret 请换成独立随机值）：
+
+```json
+{"name":"library","url":"https://example.org/hooks/tasks","secret":"replace-with-a-random-secret","enabled":true,"automatic":false,"events":["task.succeeded","task.failed"]}
+```
+
+未配置时不发送。所有创建入口均可在请求参数中传 `"webhooks":["library"]`，省略时使用管理员标为 automatic 的已启用目标，空数组显式关闭。GET /capabilities 的 webhooks 只列出启用目标名及是否默认。任务创建时绑定目标，停用、删除或更换地址后不将旧任务发往其他地址。已发出的请求无法撤回。启用前请限制管理面板访问并确认接收方可信。
+
+事件包括 task.started、transcription.completed、translation.completed、task.succeeded、task.failed、task.canceled。每次尝试开始时发送一次 started。组合任务转写完毕时已回到等待翻译队列。HTTP POST 内容示例：
+
+```json
+{"event_id":"e1","event":"task.succeeded","task_id":"t1","attempt":1,"status":"succeeded","stage":"completed","task_type":"transcribe","client_id":"clip1","tags":["demo"],"error":null,"artifacts":[]}
+```
+
+实际 artifacts 可包含字幕文件标识、格式、大小、语言等元数据。不会发送媒体、输入文件名、字幕正文、认证凭据或翻译上下文。接收方应验证 X-Webhook-Timestamp（Unix 秒）新鲜度，使用目标密钥的 UTF-8 字节计算 HMAC-SHA256，输入为时间戳、英文句点、未经重新序列化的 HTTP 原始请求体拼接的字节。将 `sha256=` 加小写十六进制摘要与 X-Webhook-Signature 作恒定时间比较。按 X-Webhook-ID（即 event_id）去重，按 attempt 区分重试。
+
+任务变化与投递记录同事务持久化。返回 2xx 代表成功，其他状态或网络错误分别等待 10、60、300、1800 秒重试，不跟随重定向。可能重复或乱序，不影响任务结果。任务历史删除时同步移除该任务的投递记录及未发送通知。

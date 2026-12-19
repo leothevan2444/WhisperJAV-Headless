@@ -132,6 +132,7 @@ function Select({
     </label>
   );
 }
+import { Webhooks } from "./webhooks";
 import { uploads, upload, type UploadItem } from "./upload";
 function Submit({
   reuse,
@@ -230,6 +231,7 @@ function Submit({
     const f = new FormData(ev.currentTarget);
 
     const opts: Dict = {};
+    if (caps.webhooks?.length) opts.webhooks = f.getAll("webhooks");
     const tags = parseTags(tagText);
     if (
       source
@@ -608,6 +610,24 @@ function Submit({
         )}
         <details>
           <summary>高级参数</summary>
+          {caps.webhooks?.length > 0 && (
+            <>
+              <p>Webhook 通知（发送任务标识、标签、状态和产物信息）</p>
+              {caps.webhooks.map((h: Dict) => (
+                <label key={h.name}>
+                  <input
+                    name="webhooks"
+                    type="checkbox"
+                    value={h.name}
+                    defaultChecked={
+                      initial?.webhooks?.includes(h.name) ?? h.automatic
+                    }
+                  />
+                  {h.name}
+                </label>
+              ))}
+            </>
+          )}
           <div className="grid">
             <label>
               优先级
@@ -859,7 +879,7 @@ function Options({
   return (
     <>
       <div className="tabs">
-        {["访问控制", "ASR 引擎选项", "服务配置"].map((t) => (
+        {["访问控制", "ASR 引擎选项", "服务配置", "Webhook"].map((t) => (
           <button
             key={t}
             className={t === tab ? "chosen" : ""}
@@ -945,6 +965,7 @@ function Options({
           })}
         </div>
       ) : null}
+      {tab === "Webhook" && <Webhooks api={api} />}
       <div hidden={tab !== "服务配置"}>
         <ServiceEditor
           active={tab === "服务配置"}

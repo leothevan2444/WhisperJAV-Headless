@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from starlette.datastructures import UploadFile
 
-from . import admin, auth
+from . import admin, auth, webhooks
 from .files import AUDIO, VIDEO, inspect, normalize_subtitle
 from .progress import snapshot
 from .runtime import Runtime
@@ -114,9 +114,13 @@ def create_app(cfg=None, engine=None):
         app.state.runtime = rt
         app.state.access = auth.Access(rt.db, rt.root / "database" / "access.secret")
         loop = asyncio.create_task(rt.loop())
+        notify = asyncio.create_task(webhooks.loop(rt.db))
         try:
             yield
         finally:
+            notify.cancel()
+            with suppress(asyncio.CancelledError):
+                await notify
             loop.cancel()
             with suppress(asyncio.CancelledError):
                 await loop
@@ -125,7 +129,7 @@ def create_app(cfg=None, engine=None):
     rt = None
     app = FastAPI(
         title="WhisperJAV Headless",
-        version="0.9.0",
+        version="0.10.0",
         lifespan=lifetime,
         docs_url=None,
         redoc_url=None,
@@ -133,6 +137,7 @@ def create_app(cfg=None, engine=None):
     app.add_middleware(Guard, cfg=c)
     app.include_router(auth.router)
     app.include_router(admin.router)
+    app.include_router(webhooks.router)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
@@ -189,6 +194,7 @@ def create_app(cfg=None, engine=None):
     async def caps():
         return rt.engine.capabilities() | dict(
             max_upload_mb=c.storage.max_upload_mb,
+            webhooks=webhooks.targets(rt.db),
             audio_extensions=sorted(AUDIO),
             video_extensions=sorted(VIDEO),
         )

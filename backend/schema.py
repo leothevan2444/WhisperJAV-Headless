@@ -287,6 +287,7 @@ class TaskTags(Strict):
 
 
 class Job(Strict):
+    webhooks: list[str] | None = Field(None, max_length=32)
     priority: int = Field(0, ge=-100, le=100)
     client_id: str | None = Field(None, max_length=128)
     tags: Tags = Field(
@@ -295,9 +296,7 @@ class Job(Strict):
 
     def fingerprint_data(self):
         # Preserve pre-tag request digests and distinguish explicit [] from inheritance.
-        return self.model_dump(
-            exclude=set() if "tags" in self.model_fields_set else {"tags"}
-        )
+        return self.model_dump(exclude={"tags", "webhooks"} - self.model_fields_set)
 
 
 class EngineOptions(Strict):

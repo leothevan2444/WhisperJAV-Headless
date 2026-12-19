@@ -10,6 +10,7 @@ from sqlalchemy import create_engine, event
 
 from .progress import initial, snapshot
 from .schema import require
+from .webhooks import enqueue, subscriptions
 
 FINAL = {"failed", "succeeded", "canceled"}
 
@@ -271,6 +272,7 @@ class Store:
                 c.exec_driver_sql(
                     "INSERT INTO idempotency_keys VALUES(?,?,?)", (key, digest, id)
                 )
+            t["subscriptions"] = subscriptions(c, q.webhooks)
             self.write(
                 c,
                 t,
@@ -281,6 +283,8 @@ class Store:
 
     def write(self, c, t, status, stage, **kw):
         ts = now()
+        previous = t.get("status")
+        first = status == "running" and not t["started_at"]
         if status != "queued":
             t.pop("front", None)
             t.pop("held", None)
@@ -310,6 +314,7 @@ class Store:
             ).get("percent")
         t.update(kw, status=status, stage=stage)
         snapshot(t)
+        enqueue(c, t, previous, first)
         c.exec_driver_sql(
             "UPDATE tasks SET status=?,queued_at=?,ended_at=?,body=? WHERE id=?",
             (status, t["queued_at"], t["ended_at"], dump(t), t["id"]),

@@ -1556,3 +1556,92 @@ def test_queue_and_reuse(client):
     assert clone.json()["tags"] == ["x"]
     assert client.delete(link).is_success
     assert len(wait(client, clone.json())["artifacts"]) == 2
+
+
+def test_webhook_delivery(client):
+    import hmac
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    log = []
+
+    class Receiver(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = self.rfile.read(int(self.headers["Content-Length"]))
+            log.append((self.headers, payload))
+            self.send_response(503 if len(log) == 1 else 204)
+            self.end_headers()
+
+    server = HTTPServer(("127.0.0.1", 0), Receiver)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        endpoint = API + "/admin/webhooks"
+        config = dict(
+            name="demo",
+            url=f"http://127.0.0.1:{server.server_port}/hook",
+            secret="test-webhook-only",
+            enabled=True,
+            events=["task.started", "task.succeeded"],
+        )
+        assert upload(client, {"webhooks": ["demo"]}).status_code == 422
+        result = client.put(endpoint, json=config)
+        assert result.is_success and config["secret"] not in result.text
+        assert wait(client, submit(client))["status"] == "succeeded"
+        assert not client.get(endpoint).json()["records"]
+        task = wait(
+            client,
+            submit(
+                client, {"webhooks": ["demo"], "client_id": "demo", "tags": ["标签"]}
+            ),
+        )
+        assert task["status"] == "succeeded"
+        for _ in range(100):
+            rec = client.get(endpoint).json()["records"]
+            if len(rec) == 2 and all(r["tries"] for r in rec):
+                break
+            time.sleep(0.05)
+        assert len(log) == 2
+        assert rec[1]["result"] == "503" and rec[1]["next_try"]
+        with client.app.state.runtime.db.db.begin() as c:
+            c.exec_driver_sql("UPDATE deliveries SET due=0 WHERE due IS NOT NULL")
+        for _ in range(100):
+            if len(log) == 3:
+                break
+            time.sleep(0.05)
+        assert log[2][1] == log[0][1]
+        headers, body = log[1]
+        sig = hmac.digest(
+            config["secret"].encode(),
+            headers["X-Webhook-Timestamp"].encode() + b"." + body,
+            "sha256",
+        ).hex()
+        assert headers["X-Webhook-Signature"] == "sha256=" + sig
+        data = json.loads(body)
+        assert data["event"] == "task.succeeded" and data["tags"] == ["标签"]
+        assert data["artifacts"] and "request" not in data and "input_name" not in data
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def test_webhook_no_redirect_on_edit(client):
+    endpoint = API + "/admin/webhooks"
+    config = dict(
+        name="local",
+        url="http://127.0.0.1:1/hook",
+        secret="test-webhook-only",
+        automatic=True,
+        enabled=True,
+        events=["task.succeeded"],
+    )
+    assert client.put(endpoint, json=config).is_success
+    rt = client.app.state.runtime
+    rt.set_mode("paused")
+    task = submit(client)
+    config["url"] = "http://127.0.0.1:1/other"
+    assert client.put(endpoint, json=config).is_success
+    rt.set_mode("normal")
+    wait(client, task)
+    assert not client.get(endpoint).json()["records"]
