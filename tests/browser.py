@@ -228,11 +228,83 @@ with tempfile.TemporaryDirectory() as tmp:
             expect(page.get_by_role("progressbar", name="转写")).to_have_attribute(
                 "aria-valuenow", "100"
             )
-            expect(page.get_by_role("columnheader", name="已耗时")).to_be_visible()
+            expect(page.get_by_role("columnheader")).to_have_text(
+                [
+                    "名称",
+                    "类型",
+                    "进度",
+                    "状态",
+                    "处理阶段",
+                    "标签",
+                    "已耗时",
+                    "预计剩余",
+                    "流水线",
+                    "模型",
+                    "语言",
+                    "设备",
+                    "优先级",
+                    "提交时间",
+                ]
+            )
+            cells = page.locator("tbody tr").first.locator("td")
+            expect(cells.nth(0)).to_have_text("demo.wav")
+            expect(cells.nth(1)).to_have_text("转写")
+            expect(cells.nth(2).get_by_role("progressbar")).to_be_visible()
+            expect(cells.nth(3).locator(".badge.succeeded")).to_be_visible()
+            expect(cells.nth(4)).to_have_text("处理完成")
+            expect(cells.nth(5)).to_have_class("tagCell")
+            expect(cells.nth(7)).to_have_text("—")
+            expect(page.locator(".details")).to_contain_text("预计完成时间")
+
+            def with_eta(route):
+                response = route.fetch()
+                data = response.json()
+                item = data["items"][0] if "items" in data else data
+                item.update(status="running", stage="transcribing")
+                item["progress"].update(
+                    eta_seconds=120,
+                    task_eta_seconds=3661,
+                    estimated_completion_at="2026-12-20T01:30:00+00:00",
+                )
+                route.fulfill(response=response, json=data)
+
+            page.route("**/api/v1/tasks*", with_eta)
+            page.route("**/api/v1/tasks/*", with_eta)
+            expect(cells.nth(7)).to_have_text("01:01:01")
+            expect(page.locator(".details")).to_contain_text("约 00:02:00")
+            expect(page.locator(".details")).to_contain_text("约 01:01:01")
+            page.unroute("**/api/v1/tasks*", with_eta)
+            page.unroute("**/api/v1/tasks/*", with_eta)
+            expect(cells.nth(7)).to_have_text("—")
+            name_col = page.locator("th[data-column=name]")
+            progress_col = page.locator("th[data-column=progress]")
+            name_col.drag_to(progress_col)
+            expect(cells.nth(2)).to_have_text("demo.wav")
+            expect(cells.nth(1).get_by_role("progressbar")).to_be_visible()
+            expect(name_col).to_have_attribute("aria-sort", "none")
+            page.reload()
+            expect(cells.nth(2)).to_have_text("demo.wav")
+            progress_col.click(button="right")
+            page.get_by_role("menuitem", name="恢复默认列顺序").click()
+            expect(cells.nth(0)).to_have_text("demo.wav")
+            row = page.locator("tbody tr").first
+            row.click(button="right")
+            expect(row).to_have_attribute("aria-selected", "true")
+            expect(page.get_by_role("menuitem", name="取消任务")).to_be_disabled()
             with page.expect_download() as info:
-                page.get_by_text("original.ja.srt", exact=False).click()
+                page.get_by_role("menuitem", name="下载 original.ja.srt").click()
             assert "hello" in info.value.path().read_text()
+            row.press("Shift+F10")
+            page.get_by_role("menuitem", name="编辑标签").click()
+            page.get_by_label("任务标签", exact=True).fill("待校对，归档, 待校对")
+            click("保存标签")
+            expect(page.locator("tbody .tagCell span")).to_have_text(["待校对", "归档"])
+            click("编辑标签")
+            click("移除标签 归档")
+            click("保存标签")
+            expect(page.locator("tbody .tagCell span")).to_have_text(["待校对"])
             click("追加翻译")
+            expect(page.get_by_label("任务标签", exact=True)).to_have_value("待校对")
             page.get_by_text("自定义翻译参数", exact=False).click()
             assert (
                 page.get_by_role("combobox", name="目标语言", exact=True).input_value()
@@ -250,6 +322,7 @@ with tempfile.TemporaryDirectory() as tmp:
             page.locator("nav").get_by_text("提交任务").click()
             click("字幕翻译")
             page.get_by_text("自定义翻译参数", exact=False).click()
+            page.get_by_label("任务标签", exact=True).fill("独立翻译")
             page.get_by_label("字幕源语言").select_option("chinese")
             page.get_by_role("combobox", name="目标语言", exact=True).select_option(
                 "korean"
@@ -265,6 +338,49 @@ with tempfile.TemporaryDirectory() as tmp:
             page.locator("tbody tr[aria-selected=true] .badge.succeeded").wait_for()
             page.get_by_text("translation.ko.srt", exact=False).wait_for()
             page.get_by_text("中文 → 韩语", exact=True).first.wait_for()
+            rows = page.locator("tbody tr")
+            selected = page.locator("tbody tr[aria-selected=true]")
+            rows.first.click()
+            rows.nth(2).click(modifiers=["Control"])
+            expect(selected).to_have_count(2)
+            expect(rows.nth(1)).to_have_attribute("aria-selected", "false")
+            rows.first.click(modifiers=["Control"])
+            expect(selected).to_have_count(1)
+            rows.nth(2).click()
+            rows.first.click(modifiers=["Shift"])
+            expect(selected).to_have_count(3)
+            rows.nth(1).click(button="right")
+            expect(selected).to_have_count(3)
+            expect(page.get_by_role("menuitem", name="编辑标签")).to_be_disabled()
+            page.get_by_role("menuitem", name="清理任务").click()
+            expect(page.locator("dialog li")).to_have_count(3)
+            click("返回")
+            rows.first.click()
+            rows.first.press("Shift+ArrowDown")
+            expect(selected).to_have_count(2)
+            page.keyboard.press("Escape")
+            expect(selected).to_have_count(0)
+            rows.first.click()
+            rows.nth(1).click(modifiers=["Control"])
+            other = page.locator("tbody tr").filter(has_text="demo.wav")
+            other.click(button="right")
+            expect(other).to_have_attribute("aria-selected", "true")
+            page.get_by_role("menuitem", name="清理任务").click()
+            expect(page.locator("dialog")).to_contain_text("demo.wav")
+            click("返回")
+            other.click(button="right")
+            page.keyboard.press("Escape")
+            expect(page.get_by_role("menu")).to_have_count(0)
+            page.locator("aside button").filter(has_text="独立翻译").click()
+            expect(page.locator("tbody tr")).to_have_count(1)
+            page.locator("tbody tr").first.click()
+            click("编辑标签")
+            click("清空标签")
+            click("保存标签")
+            expect(page.locator("tbody tr")).to_have_count(0)
+            page.locator("aside button").filter(has_text="无标签").click()
+            expect(page.locator("tbody tr")).to_have_count(1)
+            page.locator("aside button").filter(has_text="全部标签").click()
             page.locator("aside button").filter(has_text="翻译任务").click()
             expect(page.locator("tbody tr")).to_have_count(2)
             page.locator("aside button").filter(has_text="转写任务").click()
@@ -299,7 +415,7 @@ with tempfile.TemporaryDirectory() as tmp:
             search.fill("no-match")
             page.get_by_text("没有匹配的任务").wait_for()
             search.fill("demo")
-            page.get_by_role("columnheader", name="文件名").click()
+            page.get_by_role("columnheader", name="名称").click()
             page.locator("tbody tr").first.click()
             click("任务详情")
             click("清理任务")
@@ -322,6 +438,12 @@ with tempfile.TemporaryDirectory() as tmp:
                 "aria-valuenow", "100", timeout=12000
             )
             expect(page.get_by_text("已翻译字幕", exact=True)).to_be_visible()
+            rows.first.click()
+            page.keyboard.press("Control+a")
+            expect(selected).to_have_count(3)
+            click("清理任务")
+            click("确认清理任务")
+            expect(rows).to_have_count(0)
             browser.close()
     finally:
         server.should_exit = True

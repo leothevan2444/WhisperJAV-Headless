@@ -14,8 +14,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .engine import Engine, config_ref, key, provider_ref, usable
+from .eta import Forecast, forecast
 from .files import cues, publish, validate
-from .progress import SCENE, Reporter
+from .progress import SCENE, Reporter, predict
 from .schema import TranslateOptions, require
 from .store import FINAL, Store
 
@@ -126,6 +127,14 @@ class Runtime:
         await asyncio.gather(*jobs, return_exceptions=True)
         self.db.close()
 
+    def edit_tags(self, id, body):
+        # Scheduler and API share one event loop. Keep the live writer in sync
+        # before yielding, including during cancellation and progress updates.
+        t = self.db.edit_tags(id, body)
+        if id in self.active:
+            self.active[id][2]["tags"] = t["tags"]
+        return dict(id=id, tags=t["tags"])
+
     def cancel(self, id):
         t = self.db.get(id)
         if t["status"] in ("canceling", "canceled"):
@@ -213,7 +222,35 @@ class Runtime:
                     for name in ("temp", "output", "home"):
                         shutil.rmtree(p / name, ignore_errors=True)
 
-    async def execute(self, t, args, params=None):
+    def estimate(self, t, translating):
+        slot = "translation" if translating else t["effective"]["device"]
+        phase = "translation" if translating else "transcription"
+        peers = [task for _, group, task in self.active.values() if group == slot]
+        parallel = max(1, len(peers))
+        for task in peers:
+            part = task["progress"][phase]
+            part["peak_parallel"] = max(part.get("peak_parallel", 0), parallel)
+        tr_parallel = (
+            parallel
+            if translating
+            else 1 + sum(group == "translation" for _, group, _ in self.active.values())
+        )
+        try:
+            estimate = forecast(
+                t, self.db.performance_history(), translating, parallel, tr_parallel
+            )
+        except (KeyError, TypeError, ValueError, OverflowError):
+            # A malformed historical sample must not interrupt new work.
+            logging.warning("Skipping incompatible timing history")
+            estimate = Forecast(
+                following=None
+                if not translating and "translation" in t["progress"]
+                else 0
+            )
+        predict(t, estimate.total())
+        return estimate
+
+    async def execute(self, t, args, params=None, estimate=None):
         path = self.attempt(t)
         env = self.engine.env()
         n = str(t["effective"]["threads"])
@@ -228,7 +265,7 @@ class Runtime:
         token = secrets.token_hex(16) if params else None
         if token:
             env["HEADLESS_PROGRESS_TOKEN"] = token
-        reporter = Reporter(self.db, t, path, token)
+        reporter = Reporter(self.db, t, path, token, estimate)
         track = args[1:3] != [worker, "vtt"]
         proc = await asyncio.create_subprocess_exec(
             *args,
@@ -395,9 +432,13 @@ class Runtime:
         total = len(cues(src))
         tr_progress = t["progress"]["translation"]
         tr_progress.update(total_lines=total, percent=0)
+        estimate = self.estimate(t, True)
         self.db.save_progress(t)
         incomplete = await self.execute(
-            t, [self.engine.python, worker, "translate", str(src), str(out)], params
+            t,
+            [self.engine.python, worker, "translate", str(src), str(out)],
+            params,
+            estimate,
         )
         count = len(cues(out)) if out.is_file() else 0
         if not count:
@@ -409,6 +450,7 @@ class Runtime:
                 completed_lines=done,
                 percent=min(99.9, round(100 * done / max(total, 1), 1)),
             )
+        predict(t, estimate.cleanup())
         self.db.set(t, "running", "finalizing")
         if incomplete:
             t["warnings"].append("translation_incomplete")
@@ -433,8 +475,11 @@ class Runtime:
         if not self.input_available(t):
             raise Failure("input_missing")
         src = self.upload(t)
+        estimate = self.estimate(t, False)
         self.db.set(t, "running", "starting")
-        await self.execute(t, engine.command(t, src, work))
+        await self.execute(t, engine.command(t, src, work), estimate=estimate)
+        if t["stage"] != "postprocessing":
+            predict(t, estimate.cleanup())
         self.db.set(t, "running", "validating")
         p = validate(work / "output", t)
         if p:
@@ -443,6 +488,7 @@ class Runtime:
         part = t["progress"]["transcription"]
         part.update(
             percent=100,
+            subtitle_lines=len(cues(p)) if p else 0,
             current_scene=part["total_scenes"],
             processed_seconds=part["total_seconds"],
         )

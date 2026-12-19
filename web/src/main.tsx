@@ -1,3 +1,10 @@
+import {
+  ContextMenu,
+  menuPosition,
+  useColumnOrder,
+  type MenuPosition,
+} from "./table";
+import { TagInput, parseTags, type TagIndex } from "./tags";
 import { languageNames, TranslationTuning } from "./translation";
 import { Icon } from "./icon";
 import { ServiceEditor } from "./service";
@@ -126,6 +133,7 @@ function Select({
   );
 }
 function Submit({
+  tagIndex,
   source,
   caps,
   settings,
@@ -135,9 +143,11 @@ function Submit({
   caps: Dict;
   settings: Dict;
   source?: Dict;
+  tagIndex: TagIndex;
   done: (id: string) => void;
   pending: (v: boolean) => void;
 }) {
+  const [tagText, setTagText] = useState<string>(source?.tags.join(", ") ?? "");
   const [subtitle, chooseSubtitle] = useState(!!source);
   const [mode, modeSet] = useState(settings.defaults.pipeline),
     [lang, setLang] = useState(settings.defaults.language),
@@ -186,6 +196,13 @@ function Submit({
     const f = new FormData(ev.currentTarget);
 
     const opts: Dict = {};
+    const tags = parseTags(tagText);
+    if (
+      source
+        ? JSON.stringify(tags) !== JSON.stringify(source.tags)
+        : tags.length > 0
+    )
+      opts.tags = tags;
     if (f.get("client_id")) opts.client_id = f.get("client_id");
     if (Number(f.get("priority"))) opts.priority = Number(f.get("priority"));
     const d = settings.defaults,
@@ -322,6 +339,14 @@ function Submit({
           </p>
         </>
       )}
+      <TagInput
+        index={tagIndex}
+        value={tagText}
+        change={(v) => {
+          setTagText(v);
+          idem.current = crypto.randomUUID?.() ?? Math.random().toString(36);
+        }}
+      />
       <h2>{subtitle ? "翻译与输出" : "识别与输出"}</h2>
       <div className="grid defaults">
         {!subtitle && (
@@ -616,12 +641,37 @@ function TaskProgress({ task: t }: { task: Dict }) {
     </div>
   );
 }
-function metrics(p: Dict) {
+function remaining(t: Dict) {
+  const p = t.progress;
+  if (p.task_eta_seconds != null) return duration(p.task_eta_seconds);
+  if (t.status !== "running" || p.eta_seconds != null) return "—";
+  if (
+    [
+      "preparing",
+      "starting",
+      "extracting",
+      "scene_detection",
+      "loading_model",
+    ].includes(t.stage) ||
+    (["transcribing", "translating"].includes(t.stage) &&
+      !p.percent &&
+      p.elapsed_seconds < 60)
+  )
+    return "计算中";
+  return "—";
+}
+function metrics(t: Dict) {
+  const p = t.progress;
   const a = p.transcription,
     tr = p.translation;
   return {
     已耗时: duration(p.elapsed_seconds),
     阶段预计剩余: p.eta_seconds == null ? "—" : "约 " + duration(p.eta_seconds),
+    任务预计剩余:
+      p.task_eta_seconds == null
+        ? remaining(t)
+        : "约 " + duration(p.task_eta_seconds),
+    预计完成时间: when(p.estimated_completion_at),
     ...(a && { 转写进度: a.percent == null ? "—" : a.percent + "%" }),
     ...(a?.total_scenes && {
       场景序号: a.current_scene + " / " + a.total_scenes,
@@ -798,20 +848,104 @@ function Options({
     </>
   );
 }
-const columns = [
-  ["name", "文件名"],
-  ["task_type", "类型"],
-  ["status", "状态"],
-  ["stage", "处理阶段"],
-  ["progress", "进度"],
-  ["elapsed", "已耗时"],
-  ["pipeline", "流水线"],
-  ["model", "模型"],
-  ["language", "语言"],
-  ["device", "设备"],
-  ["priority", "优先级"],
-  ["created_at", "提交时间"],
-];
+const columns: Record<
+  string,
+  { title: string; cell: (t: Dict) => React.ReactNode }
+> = {
+  name: {
+    title: "名称",
+    cell: (t) => <td title={t.input_name}>{t.input_name}</td>,
+  },
+  task_type: { title: "类型", cell: (t) => <td>{text(t.task_type)}</td> },
+  progress: {
+    title: "进度",
+    cell: (t) => (
+      <td>
+        <TaskProgress task={t} />
+      </td>
+    ),
+  },
+  status: {
+    title: "状态",
+    cell: (t) => (
+      <td>
+        <Badge t={t} />
+        {(t.error || t.warnings.length > 0) && (
+          <span
+            className="warn"
+            title={[t.error, ...t.warnings]
+              .filter(Boolean)
+              .map(text)
+              .join("、")}
+          >
+            {" "}
+            <Icon name="warning" />
+          </span>
+        )}
+      </td>
+    ),
+  },
+  stage: {
+    title: "处理阶段",
+    cell: (t) => <td title={progress(t)}>{progress(t)}</td>,
+  },
+  tags: {
+    title: "标签",
+    cell: (t) => (
+      <td title={t.tags.join("、")} className="tagCell">
+        {t.tags.length
+          ? t.tags.map((v: string) => <span key={v}>{v}</span>)
+          : "—"}
+      </td>
+    ),
+  },
+  elapsed: {
+    title: "已耗时",
+    cell: (t) => <td>{duration(t.progress.elapsed_seconds)}</td>,
+  },
+  eta: {
+    title: "预计剩余",
+    cell: (t) => (
+      <td
+        title={
+          t.progress.estimated_completion_at
+            ? "预计完成 " +
+              when(t.progress.estimated_completion_at) +
+              "（不含排队）"
+            : t.progress.eta_seconds != null
+              ? "当前阶段约剩 " +
+                duration(t.progress.eta_seconds) +
+                "，后续阶段暂无估算"
+              : undefined
+        }
+      >
+        {remaining(t)}
+      </td>
+    ),
+  },
+  pipeline: {
+    title: "流水线",
+    cell: (t) => <td>{t.effective.pipeline ?? "—"}</td>,
+  },
+  model: {
+    title: "模型",
+    cell: (t) => (
+      <td title={t.effective.model ?? t.request.translation.model}>
+        {t.effective.model ?? t.request.translation.model}
+      </td>
+    ),
+  },
+  language: {
+    title: "语言",
+    cell: (t) => <td title={languages(t)}>{languages(t)}</td>,
+  },
+  device: { title: "设备", cell: (t) => <td>{t.effective.device ?? "—"}</td> },
+  priority: { title: "优先级", cell: (t) => <td>{t.priority}</td> },
+  created_at: { title: "提交时间", cell: (t) => <td>{when(t.created_at)}</td> },
+};
+const defaultColumns = Object.keys(columns);
+type Menu = MenuPosition &
+  ({ type: "task"; id: string } | { type: "column"; key: string });
 function Info({
   task: t,
   tab,
@@ -866,10 +1000,11 @@ function Info({
       <dl>
         {Object.entries({
           当前阶段: progress(t),
-          ...metrics(t.progress),
+          ...metrics(t),
           "任务 ID": t.id,
           任务类型: text(t.task_type),
           ...(t.source_task_id && { "来源任务 ID": t.source_task_id }),
+          标签: t.tags.join("、") || "—",
           客户端标识: q.client_id || "—",
           输入: t.input_name,
           语言: languages(t),
@@ -922,11 +1057,16 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
     [settings, configure] = useState<Dict>(),
     [caps, cap] = useState<Dict>(),
     [list, rows] = useState<Dict>({ items: [], total: 0 }),
-    [id, select] = useState(""),
+    [ids, setIds] = useState<string[]>([]),
+    [targets, setTargets] = useState<Dict[]>([]),
+    [anchor, setAnchor] = useState(""),
     [detail, setDetail] = useState<Dict>(),
     [kind, setKind] = useState(""),
     [source, setSource] = useState<Dict>(),
     [filter, filterBy] = useState(""),
+    [tagIndex, setTagIndex] = useState<TagIndex>({ items: [], untagged: 0 }),
+    [tag, setTag] = useState<string | null>(null),
+    [tagText, setTagText] = useState(""),
     [term, type] = useState(""),
     [search, query] = useState(""),
     [page, offset] = useState(0),
@@ -957,6 +1097,12 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
   }
   const size = 50;
   const reload = () => refresh((v) => v + 1);
+  const id = ids[ids.length - 1] || "";
+  const multi = ids.length > 1;
+  const pageIds: string[] = list.items.map((row: Dict) => row.id);
+  const selected: Dict[] = list.items.filter((row: Dict) =>
+    ids.includes(row.id),
+  );
   const task = detail?.id === id ? detail : undefined;
 
   useEffect(() => {
@@ -979,24 +1125,29 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
           search,
           sort,
           descending: String(desc),
+          ...(tag !== null && { tag }),
           ...(kind && { task_type: kind }),
           ...(filter && { status: filter }),
         });
-        const [s, l, c, a] = await Promise.all([
+        const [s, l, c, a, tags] = await Promise.all([
           api("status"),
           api("tasks?" + params),
           api("admin/settings"),
           api("capabilities"),
+          api("tags"),
         ]);
         if (!live) return;
         stats(s);
+        setTagIndex(tags);
         rows(l);
         configure(c);
         cap(a);
         fail("");
         if (page && page * size >= l.total)
           offset(Math.max(0, Math.ceil(l.total / size) - 1));
-        if (id && !l.items.some((t: Dict) => t.id === id)) select("");
+        const visible = new Set(l.items.map((row: Dict) => row.id));
+        setIds((prev) => prev.filter((key) => visible.has(key)));
+        setAnchor((prev) => (visible.has(prev) ? prev : ""));
       } catch (ex) {
         if (live) fail(String(ex));
       }
@@ -1007,7 +1158,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
       live = false;
       clearTimeout(timer);
     };
-  }, [kind, filter, search, page, sort, desc, tick, id]);
+  }, [kind, tag, filter, search, page, sort, desc, tick, id]);
   useEffect(() => {
     if (!id) {
       setDetail(undefined);
@@ -1035,17 +1186,39 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
   }, [id, tick]);
   function show(name: string) {
     error("");
-    setSource(name === "追加翻译" ? task : undefined);
+    setSource(name === "追加翻译" || name === "编辑标签" ? task : undefined);
+    if (name === "编辑标签") setTagText(task!.tags.join(", "));
+    setTargets(name ? selected : []);
     open(name);
   }
-  function choose(key: string) {
-    select(key);
+  function select(key: string) {
+    setAnchor(key);
+    setIds(key ? [key] : []);
+  }
+  function choose(key: string, ev?: React.MouseEvent | React.KeyboardEvent) {
+    const additive = ev?.ctrlKey || ev?.metaKey;
+    const start = pageIds.indexOf(anchor);
+    if (ev?.shiftKey && start >= 0) {
+      const end = pageIds.indexOf(key);
+      const range = pageIds.slice(
+        Math.min(start, end),
+        Math.max(start, end) + 1,
+      );
+      // Keep the focused task last, including when extending upwards.
+      const keys = new Set(additive ? [...ids, ...range] : range);
+      keys.delete(key);
+      setIds([...keys, key]);
+    } else if (additive) {
+      setAnchor(key);
+      setIds(ids.includes(key) ? ids.filter((k) => k !== key) : [...ids, key]);
+    } else select(key);
     error("");
     collapse(false);
   }
   function submitted(key: string) {
     show("");
     filterBy("");
+    setTag(null);
     setKind("");
     type("");
     query("");
@@ -1056,26 +1229,64 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
     change("任务详情");
     reload();
   }
-  async function action() {
+  function filterTag(name: string | null) {
+    setTag(name);
+    offset(0);
+    select("");
+    error("");
+  }
+  async function saveTags(e: React.FormEvent) {
+    e.preventDefault();
+    if (!source || busy) return;
     pending(true);
     error("");
-    const remove = modal === "清理任务";
     try {
-      await api(
-        "tasks/" +
-          id +
-          (remove ? "" : modal === "取消任务" ? "/cancel" : "/retry"),
-        { method: remove ? "DELETE" : "POST" },
+      const result = await api("tasks/" + source.id + "/tags", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          tags: parseTags(tagText),
+          expected_tags: source.tags,
+        }),
+      });
+      setDetail((prev) =>
+        prev?.id === result.id ? { ...prev, tags: result.tags } : prev,
       );
       show("");
-      setDetail(undefined);
-      if (remove) select("");
       reload();
     } catch (ex) {
       error(String(ex));
     } finally {
       pending(false);
     }
+  }
+  async function action() {
+    pending(true);
+    error("");
+    const remove = modal === "清理任务";
+    const failures: Dict[] = [];
+    const messages: string[] = [];
+    const suffix = remove ? "" : modal === "取消任务" ? "/cancel" : "/retry";
+    for (const target of targets) {
+      try {
+        await api("tasks/" + target.id + suffix, {
+          method: remove ? "DELETE" : "POST",
+        });
+      } catch (ex) {
+        failures.push(target);
+        messages.push(target.input_name + "：" + String(ex));
+      }
+    }
+    pending(false);
+    if (failures.length) {
+      setTargets(failures);
+      error(messages.join("；"));
+    } else {
+      show("");
+      setDetail(undefined);
+      if (remove) select("");
+    }
+    reload();
   }
   async function download(a: Dict) {
     try {
@@ -1092,6 +1303,146 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
   const counts = status?.counts || {},
     total = states.reduce((n, s) => n + (counts[s] || 0), 0);
   const retry = task?.translation_retry ? "重试翻译" : "重新执行";
+  const layout = useColumnOrder(defaultColumns);
+  const [menu, setMenu] = useState<Menu>();
+  const closeMenu = React.useCallback(() => setMenu(undefined), []);
+  function taskActions(inMenu: boolean) {
+    return (
+      <>
+        {" "}
+        <button
+          role={inMenu ? "menuitem" : undefined}
+          disabled={multi || !task?.can_translate}
+          title="选中有可用原文字幕的已结束转写任务"
+          onClick={() => show("追加翻译")}
+        >
+          <Icon name="translate" />
+          追加翻译
+        </button>
+        <button
+          role={inMenu ? "menuitem" : undefined}
+          disabled={multi || !task}
+          onClick={() => show("编辑标签")}
+        >
+          <Icon name="tags" />
+          编辑标签
+        </button>
+        {inMenu ? <hr /> : <i />}
+        <button
+          role={inMenu ? "menuitem" : undefined}
+          disabled={
+            !task ||
+            selected.length !== ids.length ||
+            selected.some(
+              (row) =>
+                terminal(row) ||
+                row.status === "canceling" ||
+                ["validating", "finalizing"].includes(row.stage),
+            )
+          }
+          onClick={() => show("取消任务")}
+        >
+          <Icon name="stop" />
+          取消任务
+        </button>
+        <button
+          role={inMenu ? "menuitem" : undefined}
+          disabled={
+            multi ||
+            task?.status !== "failed" ||
+            (!task.input_available && !task.translation_retry)
+          }
+          onClick={() => show(retry)}
+        >
+          <Icon name="retry" />
+          {retry}
+        </button>
+        <button
+          role={inMenu ? "menuitem" : undefined}
+          disabled={
+            !task || selected.length !== ids.length || !selected.every(terminal)
+          }
+          onClick={() => show("清理任务")}
+        >
+          <Icon name="trash" />
+          清理任务
+        </button>
+      </>
+    );
+  }
+  function rowMenu(
+    e: React.MouseEvent<HTMLElement> | React.KeyboardEvent<HTMLElement>,
+    key: string,
+  ) {
+    if (ids.includes(key)) setIds([...ids.filter((k) => k !== key), key]);
+    else select(key);
+    error("");
+    setMenu({ ...menuPosition(e), type: "task", id: key });
+  }
+  function columnMenu(
+    e: React.MouseEvent<HTMLElement> | React.KeyboardEvent<HTMLElement>,
+    key: string,
+  ) {
+    setMenu({ ...menuPosition(e), type: "column", key });
+  }
+  function contextMenu() {
+    if (!menu) return null;
+    if (menu.type === "column") {
+      const i = layout.order.indexOf(menu.key);
+      return (
+        <ContextMenu label="列设置" position={menu} close={closeMenu}>
+          <button
+            role="menuitem"
+            disabled={i === 0}
+            onClick={() => layout.move(menu.key, i - 1)}
+          >
+            向左移动一列
+          </button>
+          <button
+            role="menuitem"
+            disabled={i === layout.order.length - 1}
+            onClick={() => layout.move(menu.key, i + 1)}
+          >
+            向右移动一列
+          </button>
+          <hr />
+          <button role="menuitem" onClick={layout.reset}>
+            恢复默认列顺序
+          </button>
+        </ContextMenu>
+      );
+    }
+    if (menu.id !== id) return null;
+    return (
+      <ContextMenu label="任务操作" position={menu} close={closeMenu}>
+        {multi ? (
+          <div className="selectionCount">已选 {ids.length} 项</div>
+        ) : (
+          <>
+            <button
+              role="menuitem"
+              onClick={() => {
+                change("任务详情");
+                collapse(false);
+              }}
+            >
+              <Icon name="list" />
+              任务详情
+            </button>
+            {task?.artifacts.map((a: Dict) => (
+              <button key={a.id} role="menuitem" onClick={() => download(a)}>
+                <Icon name="download" />
+                下载{a.partial ? "部分译文 " : " "}
+                {a.name}
+              </button>
+            ))}
+            <hr />
+          </>
+        )}
+        {taskActions(true)}
+      </ContextMenu>
+    );
+  }
   const online = status?.ready && !failure;
   return (
     <main className="workspace">
@@ -1135,44 +1486,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
           <Icon name="plus" />
           提交任务
         </button>
-        <button
-          disabled={!task?.can_translate}
-          title="选中有可用原文字幕的已结束转写任务"
-          onClick={() => show("追加翻译")}
-        >
-          <Icon name="translate" />
-          追加翻译
-        </button>
-        <i />
-        <button
-          disabled={
-            !task ||
-            terminal(task) ||
-            task.status === "canceling" ||
-            ["validating", "finalizing"].includes(task.stage)
-          }
-          onClick={() => show("取消任务")}
-        >
-          <Icon name="stop" />
-          取消任务
-        </button>
-        <button
-          disabled={
-            task?.status !== "failed" ||
-            (!task.input_available && !task.translation_retry)
-          }
-          onClick={() => show(retry)}
-        >
-          <Icon name="retry" />
-          {retry}
-        </button>
-        <button
-          disabled={!task || !terminal(task)}
-          onClick={() => show("清理任务")}
-        >
-          <Icon name="trash" />
-          清理任务
-        </button>
+        {taskActions(false)}
         <i />
         <button
           onClick={() => {
@@ -1189,7 +1503,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
           <input
             type="search"
 
-            placeholder="文件名、任务 ID 或客户端标识"
+            placeholder="名称、标签、ID 或客户端标识"
             aria-label="搜索任务"
             value={term}
             maxLength={256}
@@ -1250,55 +1564,118 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
               <small>{s ? counts[s] || 0 : total}</small>
             </button>
           ))}
+          <h2>标签</h2>
+          {[
+            { name: null, count: total },
+            { name: "", count: tagIndex.untagged },
+            ...tagIndex.items,
+            ...(tag && !tagIndex.items.some((item) => item.name === tag)
+              ? [{ name: tag, count: 0 }]
+              : []),
+          ].map(({ name, count }) => (
+            <button
+              key={JSON.stringify(name)}
+              className={tag === name ? "chosen" : ""}
+              aria-pressed={tag === name}
+              onClick={() => filterTag(name)}
+            >
+              <Icon name="tags" />
+              <span className="tagName" title={name ?? undefined}>
+                {name === null ? "全部标签" : name || "无标签"}
+              </span>
+              <span className="spacer" />
+              <small>{count}</small>
+            </button>
+          ))}
         </aside>
         <div className="pane">
           <div className="tableScroll">
             <table aria-label="任务列表">
               <thead>
                 <tr>
-                  {columns.map(([k, title]) =>
-                    ["progress", "elapsed"].includes(k) ? (
-                      <th key={k} className="metric">
-                        {title}
-                      </th>
-                    ) : (
+                  {layout.order.map((k) => {
+                    const title = columns[k].title;
+                    const sortable = !["tags", "progress", "elapsed"].includes(
+                      k,
+                    );
+                    return (
                       <th
                         key={k}
+                        data-column={k}
+                        {...layout.header(k)}
+                        className={sortable ? undefined : "metric"}
+                        tabIndex={sortable ? -1 : 0}
+                        aria-haspopup="menu"
+                        onContextMenu={(e) => columnMenu(e, k)}
+                        onKeyDown={(e) => {
+                          if (
+                            e.key === "ContextMenu" ||
+                            (e.shiftKey && e.key === "F10")
+                          )
+                            columnMenu(e, k);
+                        }}
                         aria-sort={
-                          sort === k
-                            ? desc
-                              ? "descending"
-                              : "ascending"
-                            : "none"
+                          sortable
+                            ? sort === k
+                              ? desc
+                                ? "descending"
+                                : "ascending"
+                              : "none"
+                            : undefined
                         }
                       >
-                        <button
-                          onClick={() => {
-                            order(k);
-                            direction(k === sort ? !desc : false);
-                            offset(0);
-                            select("");
-                          }}
-                        >
-                          {title}
-                          {sort === k && <Icon name={desc ? "down" : "up"} />}
-                        </button>
+                        {sortable ? (
+                          <button
+                            onClick={() => {
+                              order(k);
+                              direction(k === sort ? !desc : false);
+                              offset(0);
+                              select("");
+                            }}
+                          >
+                            {title}
+                            {sort === k && <Icon name={desc ? "down" : "up"} />}
+                          </button>
+                        ) : (
+                          title
+                        )}
                       </th>
-                    ),
-                  )}
+                    );
+                  })}
                 </tr>
               </thead>
-              <tbody>
+              <tbody
+                onKeyDown={(ev) => {
+                  if (ev.key === "Escape") select("");
+                  if (
+                    (ev.ctrlKey || ev.metaKey) &&
+                    ev.key.toLowerCase() === "a"
+                  ) {
+                    ev.preventDefault();
+                    setIds(pageIds);
+                    setAnchor(pageIds[0]);
+                  }
+                }}
+              >
                 {list.items.map((t: Dict) => (
                   <tr
                     key={t.id}
-                    aria-selected={id === t.id}
+                    aria-selected={ids.includes(t.id)}
                     tabIndex={0}
-                    onClick={() => choose(t.id)}
+                    aria-haspopup="menu"
+                    onContextMenu={(e) => rowMenu(e, t.id)}
+                    onClick={(ev) => choose(t.id, ev)}
                     onKeyDown={(ev) => {
+                      if (
+                        ev.key === "ContextMenu" ||
+                        (ev.shiftKey && ev.key === "F10")
+                      ) {
+                        rowMenu(ev, t.id);
+                        return;
+                      }
                       if (ev.key === "Enter" || ev.key === " ") {
                         ev.preventDefault();
-                        choose(t.id);
+                        choose(t.id, ev);
                       }
                       if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
                         ev.preventDefault();
@@ -1308,43 +1685,22 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
                             : ev.currentTarget.previousElementSibling;
                         if (next instanceof HTMLElement) {
                           next.focus();
-                          next.click();
+                          choose(
+                            pageIds[
+                              ev.currentTarget.sectionRowIndex +
+                                (ev.key === "ArrowDown" ? 1 : -1)
+                            ],
+                            ev,
+                          );
                         }
                       }
                     }}
                   >
-                    <td title={t.input_name}>{t.input_name}</td>
-                    <td>{text(t.task_type)}</td>
-                    <td>
-                      <Badge t={t} />
-                      {(t.error || t.warnings.length > 0) && (
-                        <span
-                          className="warn"
-                          title={[t.error, ...t.warnings]
-                            .filter(Boolean)
-                            .map(text)
-                            .join("、")}
-                        >
-                          {" "}
-                          <Icon name="warning" />
-                        </span>
-                      )}
-                    </td>
-                    <td title={progress(t)}>{progress(t)}</td>
-                    <td>
-                      <TaskProgress task={t} />
-                    </td>
-                    <td>{duration(t.progress.elapsed_seconds)}</td>
-                    <td>{t.effective.pipeline ?? "—"}</td>
-                    <td
-                      title={t.effective.model ?? t.request.translation.model}
-                    >
-                      {t.effective.model ?? t.request.translation.model}
-                    </td>
-                    <td title={languages(t)}>{languages(t)}</td>
-                    <td>{t.effective.device ?? "—"}</td>
-                    <td>{t.priority}</td>
-                    <td>{when(t.created_at)}</td>
+                    {layout.order.map((k) => (
+                      <React.Fragment key={k}>
+                        {columns[k].cell(t)}
+                      </React.Fragment>
+                    ))}
                   </tr>
                 ))}
               </tbody>
@@ -1353,7 +1709,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
               <div className="empty">
                 {!status ? (
                   "正在读取任务…"
-                ) : filter || kind || search ? (
+                ) : filter || kind || search || tag !== null ? (
                   "没有匹配的任务"
                 ) : (
                   <>
@@ -1368,16 +1724,29 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
             )}
           </div>
           <div className="pager">
-            共 {list.total} 项 <span className="spacer" />
+            共 {list.total} 项{" "}
+            {ids.length > 0 && (
+              <span aria-live="polite">已选 {ids.length} 项</span>
+            )}{" "}
+            <span className="spacer" />
             {list.total > size && (
               <>
-                <button disabled={!page} onClick={() => offset(page - 1)}>
+                <button
+                  disabled={!page}
+                  onClick={() => {
+                    select("");
+                    offset(page - 1);
+                  }}
+                >
                   上一页
                 </button>
                 {page + 1} / {Math.ceil(list.total / size)}
                 <button
                   disabled={(page + 1) * size >= list.total}
-                  onClick={() => offset(page + 1)}
+                  onClick={() => {
+                    select("");
+                    offset(page + 1);
+                  }}
                 >
                   下一页
                 </button>
@@ -1455,6 +1824,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
           </>
         )}
       </footer>
+      {contextMenu()}
       {modal && (
         <Modal
           title={modal}
@@ -1468,12 +1838,34 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
         >
           {modal === "提交任务" || modal === "追加翻译" ? (
             <Submit
+              tagIndex={tagIndex}
               source={source}
               caps={caps!}
               settings={settings!}
               done={submitted}
               pending={pending}
             />
+          ) : modal === "编辑标签" && source ? (
+            <form onSubmit={saveTags} className="editTags">
+              <b>{source.input_name}</b>
+              <TagInput value={tagText} change={setTagText} index={tagIndex} />
+              <p>
+                最多 32 个标签，每个最多 64 个字符。留空保存可清除全部标签。
+              </p>
+              {err && (
+                <p role="alert" className="error">
+                  {err}
+                </p>
+              )}
+              <div className="buttons">
+                <button disabled={busy} className="primary">
+                  保存标签
+                </button>
+                <button type="button" disabled={busy} onClick={() => show("")}>
+                  返回
+                </button>
+              </div>
+            </form>
           ) : modal === "服务设置" ? (
             <Options
               save={saveSettings}
@@ -1486,13 +1878,24 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
           ) : (
             <>
               <p>
-                <b>{task?.input_name}</b>
+                <b>
+                  {targets.length === 1
+                    ? targets[0].input_name
+                    : "已选 " + targets.length + " 项"}
+                </b>
               </p>
+              {targets.length > 1 && (
+                <ul className="targetList">
+                  {targets.map((t) => (
+                    <li key={t.id}>{t.input_name}</li>
+                  ))}
+                </ul>
+              )}
               <p>
                 {modal === "清理任务"
                   ? "将永久移除任务记录、上传副本和所有字幕。本地文件不受影响。"
                   : modal === "取消任务"
-                    ? "确认停止该任务？取消后如需再次处理，请重新提交。"
+                    ? "确认停止所选任务？取消后如需再次处理，请重新提交。"
                     : modal === "重试翻译"
                       ? "将原文字幕重新发送到已配置的翻译服务。"
                       : "将使用原参数重新排队执行。"}
@@ -1501,7 +1904,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
               <div className="buttons">
                 <button
                   className={modal === "清理任务" ? "danger" : "primary"}
-                  disabled={busy || !task}
+                  disabled={busy || !targets.length}
                   onClick={action}
                 >
                   确认{modal}

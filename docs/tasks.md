@@ -78,6 +78,7 @@ id=$(jq -er '.id' <<<"$result")
 |---|---|
 | engine.direct_to_english | 仅接受 JSON 布尔值。默认 false 生成源语言字幕。true 请求识别引擎直接输出英文，产物仍叫 original，语言为 en，不额外保留源语言字幕。与同一请求的字幕翻译互斥。Qwen 仅支持 false。模型本身也需支持英译 |
 | priority | 整数 -100 到 100，默认 0。数值大的先排，同优先级按排队时间、创建顺序。不会打断已运行任务 |
+| tags | 可选字符串数组。标签保存在任务顶层，支持提交后编辑和精确筛选 |
 | client_id | 最多 128 字符，可用来关联业务记录、搜索任务，允许重复，不承担去重或权限隔离 |
 | engine | 省略时采用服务默认值。显式选项优先，然后是服务注入的默认值，剩余由上游处理。具体结果看 effective 和 effective.options |
 | translation | 默认关闭。转写请求设 enabled=true 时保留原文并生成一份译文 |
@@ -160,7 +161,7 @@ curl -fsS "${auth[@]}" -X POST "$API/tasks/$source_id/translate"
 
 ## 4. 独立翻译与追加翻译
 
-两种方式都会创建独立任务，只占翻译槽，只发布译文。共用上述 translation 参数，不能传 translation.enabled、engine 或 output.signature。允许同时指定 priority、client_id 和 output.format。
+两种方式都会创建独立任务，只占翻译槽，只发布译文。共用上述 translation 参数，不能传 translation.enabled、engine 或 output.signature。允许同时指定 tags、priority、client_id 和 output.format。
 
 上传字幕使用与音视频相同的表单结构。支持 UTF-8 编码的 .srt 和 .vtt，服务将时间轴和正文整理为内部 SRT，样式和定位信息不保证保留。language 是字幕源语言，省略时使用管理员配置的 translation.default_source，初始为 japanese。
 
@@ -181,6 +182,25 @@ id=$(jq -er '.id' <<<"$result")
 
 ## 5. 重发、查询与下载
 
+### 任务标签
+
+三个创建入口都支持 tags。上传文件时放入 request JSON 字符串，追加翻译时放在 JSON 请求体中。上传时省略表示无标签。追加翻译省略时复制来源任务当时的标签，显式传数组可覆盖，传空数组表示不继承。新任务和来源任务可以独立编辑。标签会随任务重试保留，不参与调度，不发送给模型供应商。
+
+```bash
+result=$(curl -fsS "${auth[@]}" -F 'file=@./example.mp4' \
+  -F 'request={"tags":["待校对","片单 A"]}' "$API/transcribe")
+id=$(jq -er '.id' <<<"$result")
+curl -fsS "${auth[@]}" -G --data-urlencode 'tag=待校对' "$API/tasks"
+curl -fsS "${auth[@]}" -X PUT -H 'Content-Type: application/json' \
+  -d '{"tags":["已校对","片单 A"],"expected_tags":["待校对","片单 A"]}' "$API/tasks/$id/tags"
+```
+
+每次最多传 32 项，每项去除首尾空白后为 1–64 个字符，不能包含中英文逗号或 ASCII 控制字符。区分大小写，重复项只保留第一次出现的位置。相同幂等键重发原请求返回任务当前标签，创建时显式提交的标签属于请求摘要的一部分。
+
+- GET /tasks 和 GET /tasks/{id} 返回顶层 tags 数组。历史任务默认返回 []。标签可用 search 模糊搜索，tag 参数精确匹配一个标签，`?tag=` 只查无标签任务。可与其他筛选组合。
+- GET /tags 返回全局统计，如 `{"untagged":1,"items":[{"name":"待校对","count":2}]}`。没有任务使用的标签会自动消失。
+- PUT /tasks/{id}/tags 按数组整体替换标签。发送 `{"tags":[]}` 清空。可附带 expected_tags 校验编辑前的数组及顺序，标签已变化时返回 409。成功返回 id 和 tags。Web 登录会话和 API Key 都具有任务标签管理权限。
+
 ### 分阶段进度
 
 GET /tasks 和 GET /tasks/{id} 的 progress 自 v0.6.0 起按阶段返回。建议每 3 秒轮询一次。下例为转写已结束、字幕翻译进行中的任务。
@@ -190,6 +210,8 @@ GET /tasks 和 GET /tasks/{id} 的 progress 自 v0.6.0 起按阶段返回。建�
   "percent": 50,
   "elapsed_seconds": 127,
   "eta_seconds": 12,
+  "task_eta_seconds": 14,
+  "estimated_completion_at": "2026-12-19T14:00:14+00:00",
   "transcription": {
     "percent": 100, "current_scene": 3, "total_scenes": 3,
     "processed_seconds": 48, "total_seconds": 48
@@ -201,7 +223,10 @@ GET /tasks 和 GET /tasks/{id} 的 progress 自 v0.6.0 起按阶段返回。建�
 - 只返回任务需要的阶段。percent 表示当前识别或翻译阶段的百分比，任务成功时为 100，其他无可靠比例的状态为 null。组合任务进入翻译时按翻译进度重新计数，转写结果保留在 transcription。判断任务是否成功应读取 status。
 - current_scene 是正在处理的场景序号。优先按已处理的切片时长占全部切片时长的比例计算，时长以秒为单位，可能不含静音。切片不可读时按已处理场景数计算。Balanced、Fast、Fidelity、Transformers 会间歇报告场景，单场景可能直接从 0 跳到 100。Faster 和 Qwen 缺少可靠计数时只显示阶段。
 - completed_lines 统计已得到非空译文的字幕条数，同一条重试不会重复计数。转写及翻译各阶段在产物校验和处理结束后才显示 100%。部分译文请检查 error 和 artifacts。
-- elapsed_seconds 从本次尝试首次运行开始计算，包含转写完毕后等待翻译的时间。仅重试翻译时保留已完成的转写进度。eta_seconds 仅估算当前阶段，至少观测 5 秒并取得有效进展后才有值。估算过期或样本不足时为 null。
+- elapsed_seconds 从本次尝试首次运行开始计算，包含转写完毕后等待翻译的时间。仅重试翻译时保留已完成的转写进度。`eta_seconds` 仅估算当前转写或翻译阶段，至少观测 5 秒并取得有效进展后才有值。根据最近五个区间与累计单位耗时加权平滑估算。
+- `task_eta_seconds` 是当前任务剩余处理秒数，包含可估算的收尾和后续翻译，不含排队。`estimated_completion_at` 是据此推算的 UTC 时间（ISO 8601）。仅在运行中提供。排队、结束、估算过期或样本不足时两者为 `null`。含翻译的任务缺少字幕密度或翻译速度样本时，可能只有阶段估算。开始翻译后以实际字幕条数重新估算。
+- 启动时参考最近 64 条成功任务中有进度记录的样本，按转写流水线、设备、模型、线程和语言等匹配，翻译按供应商、模型及语言方向匹配。优先选并发峰值相同的样本，取中位数。仅统计成功尝试的运行时间，任务清理后不再用于新预测。媒体时长来自上传时的音轨检查（`effective.media_seconds`），未知时为 `null`。取得场景总时长后，还可使用旧任务的场景时长与字幕密度校准。预测不额外发送文件或字幕。
+- 列表和详情查询会扣除距上次采样的时间。长场景、供应商重试和并发变化会影响准确度，调用方应以任务状态判断是否完成。
 - 普通进度采样最多每秒写入一次，阶段切换立即记录。/events 记录阶段变化，完整进度请读取任务列表或详情。升级前的历史任务可能缺少分阶段字段。
 
 ### 任务查询和重发

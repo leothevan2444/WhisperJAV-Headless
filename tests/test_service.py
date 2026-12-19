@@ -281,6 +281,9 @@ def test_translation(client):
     assert client.post(url + "/" + t["id"] + "/retry").status_code == 202
     t = wait(client, t)
     assert t["status"] == "succeeded" and t["attempt"] == 2
+    [(sample, durations)] = client.app.state.runtime.db.performance_history()
+    assert "translating" in durations and "starting" not in durations
+    assert sample["progress"]["task_eta_seconds"] is None
     assert [a["attempt"] for a in t["artifacts"]] == [1, 1, 2, 2]
     assert t["progress"]["translation"]["percent"] == 100
     assert t["progress"]["transcription"]["percent"] == 100
@@ -1217,6 +1220,8 @@ def test_weighted_progress(tmp_path):
         reporter.start -= 8
         await reporter.line("Transcribing: [=-] 2/3 [66%]")
         assert t["progress"]["eta_seconds"] == 32
+        assert t["progress"]["task_eta_seconds"] == 32
+        assert t["progress"]["estimated_completion_at"]
         await reporter.line("Transcribing: [==] 3/3 [100%]")
         await reporter.line("Transcribing: [==] 4/3 [100%]")
         reporter.close()
@@ -1267,3 +1272,215 @@ def test_eta_expires_between_samples():
     )
     assert snapshot(t)["progress"]["eta_seconds"] is None
     assert t["progress"]["elapsed_seconds"] >= 90
+
+
+def test_tags_lifecycle(client):
+    header = {"Idempotency-Key": "tagged"}
+    opts = {"tags": ["  片单 A ", "片单 A", "fav"]}
+    src = upload(client, opts, headers=header).json()
+    assert src["tags"] == ["片单 A", "fav"] and "tags" not in src["request"]
+    link = url + "/" + src["id"]
+    assert wait(client, src)["tags"] == src["tags"]
+    assert (
+        client.put(link + "/tags", json={"tags": ["片单 A", "NEW"]}).status_code == 200
+    )
+    assert (
+        client.put(
+            link + "/tags", json={"tags": [], "expected_tags": src["tags"]}
+        ).status_code
+        == 409
+    )
+    assert upload(client, opts, headers=header).json()["tags"] == ["片单 A", "NEW"]
+    assert upload(client, {"tags": ["other"]}, headers=header).status_code == 409
+    inherited = client.post(link + "/translate").json()
+    assert inherited["tags"] == ["片单 A", "NEW"]
+    assert client.post(link + "/translate", json={"tags": []}).json()["tags"] == []
+    assert client.post(link + "/translate", json={"tags": ["solo"]}).json()["tags"] == [
+        "solo"
+    ]
+    assert translate_file(client, options={"tags": ["solo"]}).json()["tags"] == ["solo"]
+    assert client.get(API + "/tags").json()["untagged"] == 1
+    assert (
+        client.get(
+            url, params={"tag": "片单 A", "task_type": "translate", "search": "new"}
+        ).json()["total"]
+        == 1
+    )
+    assert client.get(url, params={"tag": "片单"}).json()["total"] == 0
+    assert client.get(url, params={"tag": ""}).json()["total"] == 1
+    assert client.put(link + "/tags", json={"tags": []}).status_code == 200
+    assert client.get(link).json()["tags"] == []
+    assert client.delete(link).status_code == 200
+    assert (
+        client.get(url, params={"tag": "NEW"}).json()["items"][0]["id"]
+        == inherited["id"]
+    )
+    assert client.put(link + "/tags", json={"tags": []}).status_code == 404
+
+
+def test_live_tag_edit(client):
+    t = submit(client, {"client_id": "scenes"})
+    wait(client, t, ["running"])
+    link = url + "/" + t["id"]
+    assert client.put(link + "/tags", json={"tags": ["保留"]}).status_code == 200
+    assert wait(client, t)["tags"] == ["保留"]
+    assert client.get(API + "/tags").json() == {
+        "untagged": 0,
+        "items": [{"name": "保留", "count": 1}],
+    }
+    assert client.delete(link).status_code == 200
+    assert client.get(API + "/tags").json()["items"] == []
+
+
+def test_tag_validation(client):
+    t = submit(client)
+    path = url + "/" + t["id"] + "/tags"
+    for tags in (
+        "a",
+        None,
+        [3],
+        ["   "],
+        ["a,b"],
+        ["a，b"],
+        ["x" * 65],
+        ["a\nb"],
+        [str(i) for i in range(33)],
+    ):
+        assert client.put(path, json={"tags": tags}).status_code == 422
+        assert upload(client, {"tags": tags}).status_code == 422
+
+
+def test_legacy_tags_and_api_key(client):
+    t = wait(client, submit(client))
+    link = url + "/" + t["id"]
+    db = client.app.state.runtime.db
+    with db.db.begin() as c:
+        c.exec_driver_sql(
+            "UPDATE tasks SET body=json_remove(body,'$.tags') WHERE id=?", (t["id"],)
+        )
+    assert client.get(link).json()["tags"] == []
+    assert client.get(url + "?tag=").json()["items"][0]["tags"] == []
+    assert client.get(API + "/tags").json() == {"untagged": 1, "items": []}
+    client.post(auth + "enable", json={"password": "admin-password"})
+    token = client.post(auth + "reveal").json()["api_key"]
+    client.post(auth + "logout")
+    assert client.get(API + "/tags").status_code == 401
+    assert client.put(link + "/tags", json={"tags": []}).status_code == 401
+    headers = {"Authorization": "Bearer " + token}
+    assert (
+        client.put(link + "/tags", json={"tags": ["API"]}, headers=headers).status_code
+        == 200
+    )
+    assert client.get(API + "/tags", headers=headers).json()["items"] == [
+        {"name": "API", "count": 1}
+    ]
+
+
+def test_retry_retains_updated_tags(client):
+    t = wait(client, translate_file(client, options={"tags": ["original"]}).json())
+    link = url + "/" + t["id"]
+    assert t["status"] == "failed"
+    assert client.put(link + "/tags", json={"tags": ["updated"]}).status_code == 200
+    assert client.post(link + "/retry").json()["tags"] == ["updated"]
+    assert wait(client, t)["tags"] == ["updated"]
+
+
+def test_eta_pace_changes_smoothly():
+    from backend.eta import Pace
+
+    pace = Pace()
+    assert pace.remaining(4, 4, 100) is None
+    for done in range(10, 61, 10):
+        assert pace.remaining(done, done, 100) == 100 - done
+    assert pace.remaining(75, 60, 100) is None
+    assert 30 < pace.remaining(100, 70, 100) < 120
+    assert pace.remaining(150, 100, 100) is None
+
+
+def test_eta_combined_and_missing_history():
+    from copy import deepcopy
+
+    from backend.eta import forecast
+
+    t = dict(
+        effective=dict(media_seconds=100, model="small"),
+        request=dict(translation=dict(model="demo", target="french")),
+        progress=dict(
+            transcription=dict(peak_parallel=2, total_seconds=80),
+            translation=dict(total_lines=20),
+        ),
+    )
+    spans = dict(starting=5, transcribing=40, validating=1, translating=8, finalizing=2)
+    other = deepcopy(t)
+    other["progress"]["transcription"]["peak_parallel"] = 1
+    history = [(other, dict(spans, transcribing=90)), (t, spans)]
+    plan = forecast(t, history, False, 2, 1)
+    assert plan.total() == 56
+    assert plan.total(10) == 21
+    assert plan.cleanup() == 11
+    assert forecast(t, history, True, 1, 1).total() == 10
+    assert forecast(t, [], False, 2, 1).total(10) is None
+    old = deepcopy(t)
+    del old["effective"]["media_seconds"]
+    plan = forecast(t, [(old, spans)], False, 2, 1)
+    assert plan.total() is None
+    assert plan.scenes(40) == 26
+    assert plan.total(10) == 16
+    old["request"]["translation"]["model"] = "different"
+    assert forecast(t, [(old, spans)], False, 2, 1).total(10) is None
+    old["effective"]["model"] = "different"
+    assert forecast(t, [(old, spans)], False, 2, 1).scenes(40) is None
+
+
+def test_eta_expiry_and_status():
+    from datetime import datetime, timedelta, timezone
+
+    from backend.progress import predict, snapshot
+
+    t = dict(status="running", progress=dict(elapsed_seconds=0))
+    predict(t, 20)
+    p = t["progress"]
+    end = p["estimated_completion_at"]
+    assert datetime.fromisoformat(end).tzinfo == timezone.utc
+    t["started_at"] = (datetime.now(timezone.utc) - timedelta(seconds=8)).isoformat()
+    snapshot(t)
+    assert 11 <= p["task_eta_seconds"] <= 12
+    assert end == p["estimated_completion_at"]
+    t["started_at"] = (datetime.now(timezone.utc) - timedelta(seconds=40)).isoformat()
+    snapshot(t)
+    assert p["task_eta_seconds"] is p["estimated_completion_at"] is None
+    predict(t, 10**15)
+    assert p["task_eta_seconds"] is None
+    for status in ("queued", "canceling", "failed", "succeeded"):
+        t["status"] = "running"
+        predict(t, 60)
+        t["status"] = status
+        snapshot(t)
+        assert p["task_eta_seconds"] is p["estimated_completion_at"] is None
+
+
+def test_eta_history_and_api(client):
+    first = wait(client, submit(client))
+    assert first["effective"]["media_seconds"] == 2
+    assert first["progress"]["transcription"]["subtitle_lines"] == 2
+    assert first["progress"]["transcription"]["peak_parallel"] == 1
+    db = client.app.state.runtime.db
+    # Give a synthetic two-second clip a 30-second processing history.
+    with db.db.begin() as c:
+        c.exec_driver_sql(
+            """UPDATE task_events SET body=json_set(body,'$.at', '2026-01-01T00:00:' ||
+            CASE WHEN json_extract(body,'$.stage') IN ('completed','validating') THEN '30' ELSE '00' END || '+00:00')
+            WHERE task=?""",
+            (first["id"],),
+        )
+    second = submit(client, dict(client_id="slow"))
+    current = wait(client, second, ["running"])
+    for result in (current, client.get(url).json()["items"][0]):
+        p = result["progress"]
+        assert 25 <= p["task_eta_seconds"] <= 30
+        assert p["estimated_completion_at"]
+        assert p["eta_seconds"] is None
+    client.post(url + "/" + second["id"] + "/cancel")
+    assert wait(client, second)["progress"]["task_eta_seconds"] is None
+    client.delete(url + "/" + first["id"])
+    assert not list(db.performance_history())

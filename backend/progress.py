@@ -4,8 +4,10 @@ import asyncio
 import re
 import time
 import wave
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import accumulate
+
+from .eta import Forecast, Pace
 
 SCENE = re.compile(r"Transcribing:\s*\[[^\]]*\]\s*(\d{1,9})/(\d{1,9})(?=\s)")
 STAGES = {
@@ -19,7 +21,13 @@ STAGES = {
 
 
 def initial(t, stage):
-    p = dict(percent=None, elapsed_seconds=0, eta_seconds=None)
+    p = dict(
+        percent=None,
+        elapsed_seconds=0,
+        eta_seconds=None,
+        task_eta_seconds=None,
+        estimated_completion_at=None,
+    )
     if t["task_type"] == "transcribe":
         p["transcription"] = dict(
             percent=None,
@@ -51,14 +59,30 @@ def elapsed(t):
 
 
 def snapshot(t):
-    # Called on a fresh database row only. Age the estimate between worker updates.
     p = t["progress"]
     at = p.get("elapsed_seconds", 0)
     elapsed(t)
-    if p.get("eta_seconds") is not None:
-        remaining = p["eta_seconds"] - max(0, p["elapsed_seconds"] - at)
-        p["eta_seconds"] = remaining if remaining > 0 else None
+    age = max(0, p["elapsed_seconds"] - at)
+    for key in ("eta_seconds", "task_eta_seconds"):
+        left = (p.get(key) or 0) - age
+        p[key] = left if t.get("status") == "running" and left > 0 else None
+    if not p["task_eta_seconds"]:
+        p["estimated_completion_at"] = None
     return t
+
+
+def predict(t, seconds):
+    snapshot(t)
+    p = t["progress"]
+    # Invalid metadata must never overflow datetime or fail the actual job.
+    end = None
+    if seconds:
+        try:
+            end = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
+        except OverflowError:
+            seconds = None
+    p["task_eta_seconds"] = seconds
+    p["estimated_completion_at"] = end
 
 
 def timeline(root, total):
@@ -91,7 +115,9 @@ def timeline(root, total):
 
 
 class Reporter:
-    def __init__(self, db, t, path, token):
+    def __init__(self, db, t, path, token, forecast=None):
+        self.forecast = forecast or Forecast()
+        self.pace = Pace()
         self.db, self.t, self.path, self.token = db, t, path, token
         self.times = None
         self.start = time.monotonic() if token else None
@@ -119,11 +145,13 @@ class Reporter:
         key = "translation" if stage == "translating" else "transcription"
         # Reserve 100 for verified output. The last batch can still fail validation.
         p[key]["percent"] = min(99.9, int(1000 * done / total) / 10)
-        p["eta_seconds"] = (
-            max(1, round(seconds * (total - done) / done))
-            if 0 < done < total and seconds >= 5
-            else None
-        )
+        live = self.pace.remaining(seconds, done, total)
+        if live is not None:
+            predict(t, self.forecast.total(live))
+            p["eta_seconds"] = live
+        elif done >= total:
+            predict(t, None)
+            p["eta_seconds"] = None
         if stage != t["stage"]:
             self.close()
             self.db.set(t, "running", stage)
@@ -145,7 +173,12 @@ class Reporter:
             if match:
                 done, total = map(int, match.groups())
                 tr = t["progress"]["translation"]
-                if total and done <= total and tr["total_lines"] in (None, total):
+                if (
+                    total
+                    and done <= total
+                    and done > tr["completed_lines"]
+                    and tr["total_lines"] in (None, total)
+                ):
                     tr.update(completed_lines=done, total_lines=total)
                     self.update("translating", done, total)
             return
@@ -165,6 +198,10 @@ class Reporter:
                 )
                 if t["status"] != "running":
                     return
+                if self.times:
+                    estimate = self.forecast.scenes(self.times[-1])
+                    if estimate and i == 1:
+                        predict(t, estimate)
             part.update(current_scene=i, total_scenes=n)
             if self.times:
                 done, total = self.times[i - 1], self.times[-1]
@@ -177,5 +214,7 @@ class Reporter:
             return
         stage = next((s for word, s in STAGES.items() if word in line), None)
         if stage and stage != t["stage"]:
+            if stage == "postprocessing":
+                predict(t, self.forecast.cleanup())
             self.close()
             self.db.set(t, "running", stage)

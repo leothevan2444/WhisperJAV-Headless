@@ -5,12 +5,14 @@ from typing import Annotated, Literal, get_args
 import yaml
 from fastapi import HTTPException
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
     PositiveInt,
     SecretStr,
     StrictBool,
+    StringConstraints,
     model_validator,
 )
 
@@ -256,9 +258,39 @@ class Output(SubtitleOutput):
     signature: bool = True
 
 
+Tag = Annotated[
+    str,
+    StringConstraints(
+        strip_whitespace=True,
+        min_length=1,
+        max_length=64,
+        pattern=r"^[^,，\x00-\x1f\x7f]+$",
+    ),
+]
+Tags = Annotated[
+    list[Tag],
+    Field(max_length=32),
+    AfterValidator(lambda tags: list(dict.fromkeys(tags))),
+]
+
+
+class TaskTags(Strict):
+    tags: Tags
+    expected_tags: Tags | None = None
+
+
 class Job(Strict):
     priority: int = Field(0, ge=-100, le=100)
     client_id: str | None = Field(None, max_length=128)
+    tags: Tags = Field(
+        default_factory=list, description="任务标签，追加翻译省略时继承来源标签"
+    )
+
+    def fingerprint_data(self):
+        # Preserve pre-tag request digests and distinguish explicit [] from inheritance.
+        return self.model_dump(
+            exclude=set() if "tags" in self.model_fields_set else {"tags"}
+        )
 
 
 class EngineOptions(Strict):

@@ -25,6 +25,7 @@ from .schema import (
     AppendTranslation,
     Submit,
     SubtitleUpload,
+    TaskTags,
     TaskType,
     require,
     settings,
@@ -118,7 +119,7 @@ def create_app(cfg=None, engine=None):
     rt = None
     app = FastAPI(
         title="WhisperJAV Headless",
-        version="0.6.0",
+        version="0.7.0",
         lifespan=lifetime,
         docs_url=None,
         redoc_url=None,
@@ -206,7 +207,7 @@ def create_app(cfg=None, engine=None):
         q = body or AppendTranslation()
         key = idempotency(request)
         fingerprint = hashlib.sha256(
-            json.dumps(["append", id, q.model_dump()], sort_keys=True).encode()
+            json.dumps(["append", id, q.fingerprint_data()], sort_keys=True).encode()
         ).hexdigest()
         if prior := rt.db.existing(key, fingerprint):
             return prior
@@ -221,6 +222,8 @@ def create_app(cfg=None, engine=None):
             if source["effective"]["direct_to_english"]
             else source["effective"]["language"]
         )
+        if "tags" not in q.model_fields_set:
+            q.tags = source["tags"].copy()
         effective = rt.engine.prepare_translation(q, lang)
         task_id = uuid.uuid4().hex
         folder = rt.root / "uploads" / task_id
@@ -291,7 +294,7 @@ def create_app(cfg=None, engine=None):
                         digest.update(chunk)
                         await asyncio.to_thread(f.write, chunk)
                 digest.update(ext.encode())
-            digest.update(json.dumps(q.model_dump(), sort_keys=True).encode())
+            digest.update(json.dumps(q.fingerprint_data(), sort_keys=True).encode())
             fingerprint = digest.hexdigest()
             if prior := rt.db.existing(key, fingerprint):
                 return prior
@@ -302,8 +305,9 @@ def create_app(cfg=None, engine=None):
                     q, q.language or c.translation.default_source
                 )
             else:
-                await inspect(path)
+                media_seconds = await inspect(path)
                 e = rt.engine.prepare(q)
+                e["media_seconds"] = media_seconds
             if prior := rt.db.existing(key, fingerprint):
                 return prior
             t = rt.db.create(
@@ -339,6 +343,9 @@ def create_app(cfg=None, engine=None):
     async def listing(
         status: str | None = None,
         task_type: TaskType | None = None,
+        tag: str | None = Query(
+            None, max_length=64, description="精确匹配一个标签，空字符串表示无标签"
+        ),
         limit: int = Query(50, ge=1, le=200),
         offset: int = Query(0, ge=0),
         search: str = Query("", max_length=256),
@@ -349,7 +356,7 @@ def create_app(cfg=None, engine=None):
         descending: bool = True,
     ):
         total, tasks = rt.db.tasks(
-            status, limit, offset, search, sort, descending, task_type
+            status, limit, offset, search, sort, descending, task_type, tag
         )
         return dict(total=total, items=[snapshot(t) for t in tasks])
 
@@ -375,6 +382,14 @@ def create_app(cfg=None, engine=None):
             translation_retry=t["status"] == "failed" and rt.translation_retry(t),
             can_translate=t["status"] in FINAL and rt.has_original(t),
         )
+
+    @app.get(API + "/tags", summary="列出正在使用的标签和任务数")
+    async def tags():
+        return rt.db.tag_counts()
+
+    @app.put(API + "/tasks/{id}/tags", summary="替换任务标签，传空数组清除")
+    async def edit_tags(id: str, body: TaskTags):
+        return rt.edit_tags(id, body)
 
     @app.post(API + "/tasks/{id}/cancel")
     async def cancel(id: str):

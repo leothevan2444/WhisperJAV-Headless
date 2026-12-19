@@ -14,6 +14,8 @@
 | POST | /translate | 上传 UTF-8 SRT 或 WebVTT 字幕翻译 |
 | POST | /tasks/{id}/translate | 复制已结束转写任务的原文，创建独立翻译任务 |
 | GET | /tasks?status=failed&limit=20&offset=0 | 按创建时间倒序分页 |
+| GET | /tags | 全部使用中的标签、各标签任务数和无标签任务数 |
+| PUT | /tasks/{id}/tags | 替换任务标签，允许在任意阶段修改 |
 | GET | /tasks/{id}、/tasks/{id}/events | 详情和事件历史 |
 | POST | /tasks/{id}/cancel | 取消排队任务或请求终止运行进程 |
 | POST | /tasks/{id}/retry | 创建新执行记录，沿用任务 ID 和参数 |
@@ -23,7 +25,7 @@
 
 GET /status 的 headless_version 是 Headless 服务版本，与 OpenAPI 一致。GET /capabilities 的 version 是上游 WhisperJAV 引擎版本。
 
-任务列表支持 search 按文件名、任务 ID 或 client_id 子串搜索，可与 status 和 task_type 筛选组合。sort 可选 created_at、task_type、name、priority、status、stage、pipeline、model、device、language。descending 默认 true。先筛选和排序，再按 limit 和 offset 分页。
+任务列表支持 search 按文件名、任务 ID、client_id 或标签子串搜索，可与 status、task_type 和 tag 精确筛选组合。sort 可选 created_at、task_type、name、priority、status、stage、pipeline、model、device、language。descending 默认 true。先筛选和排序，再按 limit 和 offset 分页。
 
 状态码 401 表示未登录或密钥不正确，403 表示权限不足或拒绝跨站写入，404 表示资源不存在，409 表示当前状态或幂等键冲突，413 表示超限，415 表示请求类型不受支持，422 表示输入或参数无效。启用鉴权后，程序请求使用 `Authorization: Bearer <API Key>`，浏览器可使用登录会话。健康检查、静态界面和 API 文档可匿名访问。/healthz 检查进程，/readyz 检查设备和至少一条基本可用流水线，不能替代具体任务的依赖验证。
 
@@ -42,7 +44,7 @@ GET /status 的 headless_version 是 Headless 服务版本，与 OpenAPI 一致�
 | 操作 | 密码登录会话 | API Key | 关闭鉴权 |
 |---|---|---|---|
 | 查看运行状态、模型能力及已启用的供应商名称和模型 | 允许 | 允许 | 允许 |
-| 提交、下载、取消、重试、清理任意任务 | 允许 | 允许 | 允许 |
+| 提交、编辑标签、下载、取消、重试、清理任意任务 | 允许 | 允许 | 允许 |
 | 读写服务配置、管理模型供应商 | 允许 | 403 | 允许 |
 | 查看或轮换服务 API Key、修改密码 | 允许，修改时验证当前密码 | 403 | 先设置密码并启用鉴权 |
 

@@ -25,9 +25,9 @@ async def inspect(path):
         "-select_streams",
         "a",
         "-show_entries",
-        "stream=index",
+        "stream=index:format=duration",
         "-of",
-        "csv=p=0",
+        "json",
         str(path),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
@@ -38,7 +38,13 @@ async def inspect(path):
         proc.kill()
         await proc.wait()
         raise
-    require(proc.returncode == 0 and out.strip(), "音轨缺失或容器格式不支持")
+    data = json.loads(out) if proc.returncode == 0 and out.strip() else {}
+    require(data.get("streams"), "音轨缺失或容器格式不支持")
+    try:
+        duration = float(data["format"]["duration"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return duration if 0 < duration < float("inf") else None
 
 
 def cues(path):

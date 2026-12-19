@@ -7,7 +7,7 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, event
 
-from .progress import elapsed, initial
+from .progress import initial, snapshot
 from .schema import require
 
 FINAL = {"failed", "succeeded", "canceled"}
@@ -53,7 +53,36 @@ class Store:
     def get(self, id):
         rows = self.rows("SELECT body FROM tasks WHERE id=?", id)
         require(rows, "任务不存在", 404)
-        return json.loads(rows[0][0])
+        return self.task(rows[0][0])
+
+    @staticmethod
+    def task(body):
+        task = json.loads(body)
+        task.setdefault("tags", [])
+        return task
+
+    def tag_counts(self):
+        rows = self.rows("""SELECT j.value,COUNT(*) FROM tasks t
+            LEFT JOIN json_each(t.body,'$.tags') j ON true
+            GROUP BY j.value ORDER BY j.value COLLATE NOCASE,j.value""")
+        return dict(
+            untagged=sum(n for name, n in rows if name is None),
+            items=[dict(name=name, count=n) for name, n in rows if name is not None],
+        )
+
+    def edit_tags(self, id, body):
+        with self.db.begin() as c:
+            row = c.exec_driver_sql("SELECT body FROM tasks WHERE id=?", (id,)).first()
+            require(row, "任务不存在", 404)
+            t = self.task(row[0])
+            require(
+                body.expected_tags is None or body.expected_tags == t["tags"],
+                "标签已被其他客户端修改，请重新打开编辑窗口",
+                409,
+            )
+            t["tags"] = body.tags
+            c.exec_driver_sql("UPDATE tasks SET body=? WHERE id=?", (dump(t), id))
+        return t
 
     def related(self, id, table):
         return [
@@ -62,6 +91,30 @@ class Store:
                 f"SELECT body FROM task_{table} WHERE task=? ORDER BY seq", id
             )
         ]
+
+    def performance_history(self):
+        # Fetch only stage boundaries, never the full log of each attempt.
+        records = self.rows("""
+            SELECT t.body, (
+                SELECT json_group_array(json_array(json_extract(body,'$.at'),
+                    json_extract(body,'$.status'), json_extract(body,'$.stage')))
+                FROM (SELECT body FROM task_events WHERE task=t.id
+                      AND attempt=json_extract(t.body,'$.attempt') ORDER BY seq)
+            )
+            FROM (SELECT id,body FROM tasks WHERE status='succeeded'
+                  ORDER BY ended_at DESC LIMIT 64) t
+            WHERE json_extract(t.body,'$.progress.elapsed_seconds') IS NOT NULL
+        """)
+        for body, events in records:
+            points = json.loads(events)
+            durations = {}
+            for (start, status, stage), (end, _, _) in zip(points, points[1:]):
+                if status == "running":
+                    delta = (
+                        datetime.fromisoformat(end) - datetime.fromisoformat(start)
+                    ).total_seconds()
+                    durations[stage] = durations.get(stage, 0) + max(0, delta)
+            yield json.loads(body), durations
 
     def pending(self):
         return [
@@ -88,7 +141,9 @@ class Store:
             FROM tasks WHERE status='queued' GROUP BY 1""")
         )
 
-    def tasks(self, status, limit, offset, search, sort, descending, task_type):
+    def tasks(
+        self, status, limit, offset, search, sort, descending, task_type, tag=None
+    ):
         columns = {
             "created_at": "seq",
             "task_type": "json_extract(body,'$.task_type')",
@@ -107,11 +162,18 @@ class Store:
         if task_type:
             where += " AND json_extract(body,'$.task_type')=?"
             args.append(task_type)
+        if tag is not None:
+            if tag:
+                where += " AND EXISTS (SELECT 1 FROM json_each(tasks.body,'$.tags') j WHERE j.value=?)"
+                args.append(tag)
+            else:
+                where += " AND COALESCE(json_array_length(body,'$.tags'),0)=0"
         if term := search.strip():
             where += """ AND (instr(lower(json_extract(body,'$.input_name')),lower(?))
                 OR instr(lower(id),lower(?))
-                OR instr(lower(json_extract(body,'$.request.client_id')),lower(?)))"""
-            args.extend([term] * 3)
+                OR instr(lower(json_extract(body,'$.request.client_id')),lower(?))
+                OR EXISTS (SELECT 1 FROM json_each(tasks.body,'$.tags') j WHERE instr(lower(j.value),lower(?))))"""
+            args.extend([term] * 4)
         order = columns[sort] + (" DESC" if descending else " ASC")
         total = self.rows("SELECT count(*) FROM tasks" + where, *args)[0][0]
         rows = self.rows(
@@ -122,7 +184,7 @@ class Store:
             limit,
             offset,
         )
-        return total, [json.loads(r[0]) for r in rows]
+        return total, [self.task(r[0]) for r in rows]
 
     def existing(self, key, digest):
         if not key:
@@ -152,7 +214,8 @@ class Store:
             created_at=ts,
             queued_at=ts,
             priority=q.priority,
-            request=q.model_dump(),
+            request=q.model_dump(exclude={"tags"}),
+            tags=q.tags,
             effective=e,
             input_name=input_name,
             attempt=1,
@@ -203,7 +266,7 @@ class Store:
                 "translation" if stage == "translating" else "transcription", {}
             ).get("percent")
         t.update(kw, status=status, stage=stage)
-        elapsed(t)
+        snapshot(t)
         c.exec_driver_sql(
             "UPDATE tasks SET status=?,queued_at=?,ended_at=?,body=? WHERE id=?",
             (status, t["queued_at"], t["ended_at"], dump(t), t["id"]),
@@ -263,7 +326,7 @@ class Store:
         with self.db.begin() as c:
             c.exec_driver_sql(
                 "UPDATE tasks SET body=? WHERE id=? AND status='running'",
-                (dump(elapsed(t)), t["id"]),
+                (dump(snapshot(t)), t["id"]),
             )
 
     def claim(self, t, status, stage):

@@ -3,6 +3,7 @@ import "@fortawesome/fontawesome-svg-core/styles.css";
 import { FontAwesomeIcon } from "@fortawesome/react-fontawesome";
 import {
   faSignal,
+  faTags,
   faEye,
   faEyeSlash,
   faCopy,
@@ -28,6 +29,7 @@ import {
 config.autoAddCss = false;
 const icons = {
   signal: faSignal,
+  tags: faTags,
   show: faEye,
   hide: faEyeSlash,
   copy: faCopy,

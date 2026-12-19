@@ -271,7 +271,7 @@ table {
   border-spacing: 0;
   table-layout: fixed;
   width: 100%;
-  min-width: 1460px;
+  min-width: 1590px;
   font-variant-numeric: tabular-nums;
 }
 thead {
@@ -293,23 +293,23 @@ th {
   border-color: var(--line);
   width: 92px;
 }
-th:first-child {
+th[data-column="name"] {
   width: auto;
 }
-th:nth-child(2) {
+th[data-column="task_type"] {
   width: 65px;
 }
-th:nth-child(4) {
+th[data-column="stage"] {
   width: 150px;
 }
-th:nth-child(8) {
+th[data-column="model"] {
   width: 140px;
 }
-th:nth-child(11),
-th:nth-child(10) {
+th[data-column="priority"],
+th[data-column="device"] {
   width: 72px;
 }
-th:last-child {
+th[data-column="created_at"] {
   width: 165px;
 }
 th button {
@@ -321,7 +321,17 @@ th button {
 td {
   padding: 4px 9px;
 }
+.selectionCount {
+  padding: 5px 10px;
+  color: #496277;
+}
+.targetList {
+  max-height: 32vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
 tbody tr {
+  user-select: none;
   cursor: pointer;
 }
 tbody tr:nth-child(even) {
@@ -771,14 +781,14 @@ footer {
 .tuning .grid {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
-th:nth-child(9) {
+th[data-column="language"] {
   width: 132px;
 }
 
 th.metric {
   text-align: center;
 }
-th:nth-child(5) {
+th[data-column="progress"] {
   width: 180px;
 }
 .meters {
@@ -806,4 +816,95 @@ th:nth-child(5) {
 }
 .meters span span {
   position: relative;
+}
+
+th[data-column="tags"] {
+  width: 130px;
+}
+.tagName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 14em;
+}
+.tagInput {
+  margin: 8px 0;
+}
+.tagInput input {
+  width: 100%;
+  margin-top: 4px;
+}
+.tagChoices {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 5px;
+  max-height: 100px;
+  overflow: auto;
+  font-size: 12px;
+}
+.tagChoices button,
+.tagCell span {
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 12px;
+}
+.tagCell span,
+.tagChoices button[aria-label] {
+  background: #e5f1ff;
+  color: #174770;
+  border: 1px solid #b9d2ec;
+  margin-right: 3px;
+}
+.tagChoices button,
+.editTags {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.tagChoices button {
+  max-width: 100%;
+}
+
+th[draggable] {
+  cursor: grab;
+  user-select: none;
+}
+th[draggable]:active,
+th[draggable] button:active {
+  cursor: grabbing;
+}
+.contextMenu {
+  position: fixed;
+  z-index: 10;
+  min-width: 160px;
+  max-width: calc(100vw - 8px);
+  max-height: calc(100dvh - 8px);
+  overflow: auto;
+  padding: 3px;
+  background: white;
+  border: 1px solid #97aabb;
+  box-shadow: 2px 3px 8px #192e4738;
+}
+.contextMenu button {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 9px;
+  border: 1px solid transparent;
+  background: white;
+  white-space: normal;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.contextMenu button:focus-visible {
+  background: var(--selected);
+  outline: none;
+}
+.contextMenu svg {
+  color: var(--blue);
+  width: 15px;
+}
+.contextMenu hr {
+  margin: 3px 1px;
+  border: 0;
+  border-top: 1px solid var(--line);
 }
