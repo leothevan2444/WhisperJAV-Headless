@@ -132,7 +132,10 @@ function Select({
     </label>
   );
 }
+import { uploads, upload, type UploadItem } from "./upload";
 function Submit({
+  reuse,
+  dropped,
   tagIndex,
   source,
   caps,
@@ -143,28 +146,59 @@ function Submit({
   caps: Dict;
   settings: Dict;
   source?: Dict;
+  reuse?: Dict;
+  dropped?: File[];
   tagIndex: TagIndex;
   done: (id: string) => void;
   pending: (v: boolean) => void;
 }) {
-  const [tagText, setTagText] = useState<string>(source?.tags.join(", ") ?? "");
-  const [subtitle, chooseSubtitle] = useState(!!source);
-  const [mode, modeSet] = useState(settings.defaults.pipeline),
-    [lang, setLang] = useState(settings.defaults.language),
-    [model, setModel] = useState(""),
-    [device, setDevice] = useState(settings.execution.device),
-    [fmt, setFmt] = useState(settings.defaults.output_format),
-    [out, setOut] = useState("原文"),
-    [provider, setProvider] = useState(
-      caps.providers[settings.translation.default_provider]
-        ? settings.translation.default_provider
-        : "",
+  const initial = reuse?.request,
+    eff = reuse?.effective,
+    tr0 = initial?.translation;
+  const [batch, setBatch] = useState<UploadItem[]>(() =>
+    uploads(dropped ?? []),
+  );
+  const [tagText, setTagText] = useState<string>(
+    (reuse ?? source)?.tags.join(", ") ?? "",
+  );
+  const [subtitle, chooseSubtitle] = useState(
+    !!source ||
+      reuse?.task_type === "translate" ||
+      !!dropped?.[0]?.name.match(/\.(vtt|srt)$/i),
+  );
+  const [mode, modeSet] = useState(eff?.pipeline ?? settings.defaults.pipeline),
+    [lang, setLang] = useState(eff?.language ?? settings.defaults.language),
+    [model, setModel] = useState(eff?.model ?? ""),
+    [device, setDevice] = useState(eff?.device ?? settings.execution.device),
+    [fmt, setFmt] = useState(
+      initial?.output?.format ?? settings.defaults.output_format,
     ),
-    [tm, setTm] = useState(""),
-    [target, setTarget] = useState(settings.translation.default_target),
-    [tuning, setTuning] = useState<Dict>({}),
-    [tone, setTone] = useState(settings.translation.tone),
-    [extra, setExtra] = useState<Dict>({}),
+    [out, setOut] = useState(
+      eff?.direct_to_english
+        ? "直接转英文"
+        : tr0?.enabled
+          ? "原文 + 译文"
+          : "原文",
+    ),
+    [provider, setProvider] = useState(
+      tr0?.provider ??
+        (caps.providers[settings.translation.default_provider]
+          ? settings.translation.default_provider
+          : ""),
+    ),
+    [tm, setTm] = useState(tr0?.model ?? ""),
+    [target, setTarget] = useState(
+      tr0?.target ?? settings.translation.default_target,
+    ),
+    [tuning, setTuning] = useState<Dict>(
+      Object.fromEntries(
+        ["scene_threshold", "max_batch_size", "temperature", "top_p"]
+          .filter((k) => tr0?.[k] != null)
+          .map((k) => [k, tr0[k]]),
+      ),
+    ),
+    [tone, setTone] = useState(tr0?.tone ?? settings.translation.tone),
+    [extra, setExtra] = useState<Dict>(eff?.options ?? {}),
     [busy, setBusy] = useState(false),
     [err, setErr] = useState("");
   const idem = useRef(crypto.randomUUID?.() ?? Math.random().toString(36));
@@ -200,7 +234,7 @@ function Submit({
     if (
       source
         ? JSON.stringify(tags) !== JSON.stringify(source.tags)
-        : tags.length > 0
+        : reuse || tags.length > 0
     )
       opts.tags = tags;
     if (f.get("client_id")) opts.client_id = f.get("client_id");
@@ -236,24 +270,55 @@ function Submit({
     if (!subtitle && !f.has("signature")) output.signature = false;
     if (Object.keys(output).length) opts.output = output;
     const payload = Object.keys(opts).length ? JSON.stringify(opts) : undefined;
+    if (batch.length > 1) {
+      const next = batch.map((item) => ({ ...item }));
+      try {
+        for (const item of next) {
+          if (item.id) continue;
+          item.error = undefined;
+          try {
+            item.id = await upload(
+              item,
+              subtitle ? "translate" : "transcribe",
+              payload,
+              (n) => {
+                item.progress = n;
+                setBatch([...next]);
+              },
+            );
+          } catch (ex) {
+            item.error = String(ex);
+          }
+          setBatch([...next]);
+        }
+        if (next.every((item) => item.id)) done(next[next.length - 1].id!);
+        else setErr("部分文件未提交，重试只处理失败文件。");
+      } finally {
+        setBusy(false);
+        pending(false);
+      }
+      return;
+    }
     const form = new FormData();
-    if (!source) {
-      form.set("file", f.get("file")!);
+    if (!source && !reuse) {
+      form.set("file", batch[0]?.file ?? f.get("file")!);
       if (payload) form.set("request", payload);
     }
-    const route = source
-      ? "tasks/" + source.id + "/translate"
-      : subtitle
-        ? "translate"
-        : "transcribe";
+    const route = reuse
+      ? "tasks/" + reuse.id + "/resubmit"
+      : source
+        ? "tasks/" + source.id + "/translate"
+        : subtitle
+          ? "translate"
+          : "transcribe";
     try {
       const t = await api(route, {
         method: "POST",
         headers: {
           "Idempotency-Key": idem.current,
-          ...(source && payload && { "Content-Type": "application/json" }),
+          ...((source || reuse) && { "Content-Type": "application/json" }),
         },
-        body: source ? payload : form,
+        body: reuse ? (payload ?? "{}") : source ? payload : form,
       });
       done(t.id);
     } catch (e) {
@@ -271,299 +336,347 @@ function Submit({
         (idem.current = crypto.randomUUID?.() ?? Math.random().toString(36))
       }
     >
-      {source ? (
-        <p>
-          使用「{source.input_name}」的原文字幕创建独立翻译任务。源语言为
-          {text(
-            source.effective.direct_to_english
-              ? "english"
-              : source.effective.language,
-          )}
-          。
-        </p>
-      ) : (
-        <>
-          <div className="tabs">
-            {["音视频转写", "字幕翻译"].map((title, i) => (
-              <button
-                type="button"
-                disabled={busy}
-                key={title}
-                className={subtitle === !!i ? "chosen" : ""}
-                onClick={() => {
-                  if (subtitle === !!i) return;
-                  chooseSubtitle(!!i);
-                  setLang(
-                    i
-                      ? settings.translation.default_source
-                      : settings.defaults.language,
-                  );
-                  setTarget(settings.translation.default_target);
-                  setTuning({});
-                  setOut("原文");
-                  setExtra({});
-                  setModel("");
-                  setErr("");
-                  idem.current =
-                    crypto.randomUUID?.() ?? Math.random().toString(36);
-                }}
-              >
-                {title}
-              </button>
+      <fieldset disabled={busy} className="submitFields">
+        {reuse ? (
+          <p>
+            复用「{reuse.input_name}」创建新任务。参数已按原任务填入，可修改。
+          </p>
+        ) : source ? (
+          <p>
+            使用「{source.input_name}」的原文字幕创建独立翻译任务。源语言为
+            {text(
+              source.effective.direct_to_english
+                ? "english"
+                : source.effective.language,
+            )}
+            。
+          </p>
+        ) : (
+          <>
+            <div className="tabs">
+              {["音视频转写", "字幕翻译"].map((title, i) => (
+                <button
+                  type="button"
+                  disabled={busy}
+                  key={title}
+                  className={subtitle === !!i ? "chosen" : ""}
+                  onClick={() => {
+                    if (subtitle === !!i) return;
+                    setBatch([]);
+                    chooseSubtitle(!!i);
+                    setLang(
+                      i
+                        ? settings.translation.default_source
+                        : settings.defaults.language,
+                    );
+                    setTarget(settings.translation.default_target);
+                    setTuning({});
+                    setOut("原文");
+                    setExtra({});
+                    setModel("");
+                    setErr("");
+                    idem.current =
+                      crypto.randomUUID?.() ?? Math.random().toString(36);
+                  }}
+                >
+                  {title}
+                </button>
+              ))}
+            </div>
+            <h2>{subtitle ? "上传 SRT 或 VTT 字幕" : "上传音频或视频"}</h2>
+            <input
+              key={String(subtitle)}
+              aria-label={subtitle ? "字幕文件" : "音频或视频"}
+              type="file"
+              multiple
+              required={!batch.length}
+              name="file"
+              accept={(subtitle
+                ? caps.subtitle_extensions
+                : [...caps.audio_extensions, ...caps.video_extensions]
+              ).join(",")}
+              onChange={(e) => {
+                const el = e.currentTarget;
+                setBatch(uploads(Array.from(el.files ?? [])));
+                setErr("");
+                el.setCustomValidity(
+                  (el.files?.length === 1 ? el.files[0].size : 0) >
+                    settings.storage.max_upload_mb * 1024 ** 2
+                    ? "文件超过上传上限"
+                    : "",
+                );
+              }}
+            />
+            <p>
+              可多选，按顺序逐个上传，每个最大 {settings.storage.max_upload_mb}{" "}
+              MiB。
+              {subtitle ? "字幕须为 UTF-8 编码。" : "视频须包含音轨。"}
+            </p>
+          </>
+        )}
+        {batch.length > 0 && (
+          <div className="uploadList">
+            {batch.map((item) => (
+              <div key={item.key}>
+                {item.file.name} ·{" "}
+                {item.id ? "已提交" : (item.error ?? item.progress + "%")}
+              </div>
             ))}
           </div>
-          <h2>{subtitle ? "上传 SRT 或 VTT 字幕" : "上传音频或视频"}</h2>
-          <input
-            key={String(subtitle)}
-            aria-label={subtitle ? "字幕文件" : "音频或视频"}
-            type="file"
-            required
-            name="file"
-            accept={(subtitle
-              ? caps.subtitle_extensions
-              : [...caps.audio_extensions, ...caps.video_extensions]
-            ).join(",")}
-            onChange={(e) => {
-              const el = e.currentTarget;
-              el.setCustomValidity(
-                (el.files?.[0]?.size ?? 0) >
-                  settings.storage.max_upload_mb * 1024 ** 2
-                  ? "文件超过上传上限"
-                  : "",
-              );
-            }}
-          />
-          <p>
-            每次一个文件，最大 {settings.storage.max_upload_mb} MiB。
-            {subtitle ? "字幕须为 UTF-8 编码。" : "视频须包含音轨。"}
-          </p>
-        </>
-      )}
-      <TagInput
-        index={tagIndex}
-        value={tagText}
-        change={(v) => {
-          setTagText(v);
-          idem.current = crypto.randomUUID?.() ?? Math.random().toString(36);
-        }}
-      />
-      <h2>{subtitle ? "翻译与输出" : "识别与输出"}</h2>
-      <div className="grid defaults">
-        {!subtitle && (
-          <Select
-            title="目标字幕"
-            options={[
-              "原文",
-              ...(mode !== "qwen" ? ["直接转英文"] : []),
-              "原文 + 译文",
-            ]}
-            value={out}
-            change={setOut}
-          />
-        )}{" "}
-        <Select
-          title="字幕格式"
-          options={caps.formats}
-          value={fmt}
-          change={setFmt}
+        )}
+        <TagInput
+          index={tagIndex}
+          value={tagText}
+          change={(v) => {
+            setTagText(v);
+            idem.current = crypto.randomUUID?.() ?? Math.random().toString(36);
+          }}
         />
-      </div>
-      {!subtitle && (
-        <details>
-          <summary>
-            自定义转写参数 · {mode} · {text(lang)} · {model || defaultModel} ·{" "}
-            {device}
-          </summary>
-          <div className="grid">
-            {" "}
+        <h2>{subtitle ? "翻译与输出" : "识别与输出"}</h2>
+        <div className="grid defaults">
+          {!subtitle && (
             <Select
-              title="流水线"
-              options={Object.keys(caps.pipelines)}
-              value={mode}
-              change={(v) => {
-                modeSet(v);
-                setModel("");
-                setExtra({});
-                setOut("原文");
-              }}
+              title="目标字幕"
+              options={[
+                "原文",
+                ...(mode !== "qwen" ? ["直接转英文"] : []),
+                "原文 + 译文",
+              ]}
+              value={out}
+              change={setOut}
             />
-            <Select
-              title="源语言"
-              options={caps.languages}
-              value={lang}
-              change={(v) => {
-                setLang(v);
-                setModel("");
-                setOut("原文");
-              }}
-            />
-            <Select
-              title="模型"
-              options={models}
-              value={model}
-              change={setModel}
-              blank={"默认 · " + defaultModel}
-            />
-            <Select
-              title="设备"
-              options={["auto", ...caps.devices]}
-              value={device}
-              change={setDevice}
-            />
-          </div>
-        </details>
-      )}{" "}
-      {!subtitle && (!pipe.available || !models.length) && (
-        <p className="error">
-          当前组合不可用 · {pipe.missing.join("、") || "没有匹配语言的权重"}
-        </p>
-      )}
-      {translating && (
-        <>
-          <p className="warn">
-            原文字幕及填写的上下文将发送至所选翻译服务。
-            {!Object.keys(caps.providers).length &&
-              "管理员尚未启用可用的翻译服务。"}
-          </p>
-          {!targetLang && (
-            <p className="error">请展开自定义翻译参数，选择不同的目标语言。</p>
-          )}
+          )}{" "}
+          <Select
+            title="字幕格式"
+            options={caps.formats}
+            value={fmt}
+            change={setFmt}
+          />
+        </div>
+        {!subtitle && (
           <details>
             <summary>
-              自定义翻译参数 · {text(sourceLang)} →{" "}
-              {text(targetLang) || "请选择"} · {provider || "未配置"} ·{" "}
-              {tm || caps.providers[provider]?.default_model} · {text(tone)}
+              自定义转写参数 · {mode} · {text(lang)} · {model || defaultModel} ·{" "}
+              {device}
             </summary>
             <div className="grid">
-              {subtitle && !source && (
-                <Select
-                  title="字幕源语言"
-                  options={caps.translation_sources}
-                  value={lang}
-                  change={setLang}
-                />
-              )}
+              {" "}
               <Select
-                title="目标语言"
-                options={caps.translation_targets.filter(
-                  (v: string) => v !== sourceLang,
-                )}
-                value={targetLang}
-                change={setTarget}
-                blank="请选择不同的目标语言"
-              />
-              <Select
-                title="翻译服务"
-                value={provider}
-                options={Object.keys(caps.providers)}
-                blank={provider ? undefined : "请选择"}
+                title="流水线"
+                options={Object.keys(caps.pipelines)}
+                value={mode}
                 change={(v) => {
-                  setProvider(v);
-                  setTm("");
+                  modeSet(v);
+                  setModel("");
+                  setExtra({});
+                  setOut("原文");
                 }}
               />
               <Select
-                title="翻译模型"
-                value={tm}
-                options={caps.providers[provider]?.models || []}
-                blank={
-                  "默认 · " + (caps.providers[provider]?.default_model ?? "无")
-                }
-                change={setTm}
+                title="源语言"
+                options={caps.languages}
+                value={lang}
+                change={(v) => {
+                  setLang(v);
+                  setModel("");
+                  setOut("原文");
+                }}
               />
               <Select
-                title="风格"
-                value={tone}
-                options={["standard", "contextual", "pornify"]}
-                change={setTone}
+                title="模型"
+                options={models}
+                value={model}
+                change={setModel}
+                blank={"默认 · " + defaultModel}
+              />
+              <Select
+                title="设备"
+                options={["auto", ...caps.devices]}
+                value={device}
+                change={setDevice}
               />
             </div>
           </details>
-          <details className="film-context">
-            <summary>上下文信息（可选）</summary>
-            <p>仅用于当前任务，随任务记录保存。</p>
-            <label>
-              影片标题
-              <input name="movie_title" maxLength={512} />
-            </label>
-            <label>
-              人物名称
-              <textarea name="names" rows={2} maxLength={4096} />
-            </label>
-            <label>
-              剧情简介
-              <textarea name="plot" rows={3} maxLength={8192} />
-            </label>
-          </details>
-          <TranslationTuning
-            values={tuning}
-            defaults={settings.translation}
-            change={(key, value) =>
-              setTuning({ ...tuning, [key]: value ?? undefined })
-            }
-          />
-        </>
-      )}
-      <details>
-        <summary>高级参数</summary>
-        <div className="grid">
-          <label>
-            优先级
-            <input
-              type="number"
-              name="priority"
-              defaultValue={0}
-              min={-100}
-              max={100}
-            />
-          </label>
-          <label>
-            客户端标识
-            <input name="client_id" maxLength={128} />
-          </label>
-          {!subtitle && (
-            <>
-              {Object.entries(pipe.parameters).map(([k, f]: [string, any]) => {
-                const set = (v: string) => {
-                  let next = { ...extra };
-                  if (!v) delete next[k];
-                  else next[k] = Array.isArray(f) ? v : Number(v);
-                  setExtra(next);
-                };
-                return Array.isArray(f) ? (
+        )}{" "}
+        {!subtitle && (!pipe.available || !models.length) && (
+          <p className="error">
+            当前组合不可用 · {pipe.missing.join("、") || "没有匹配语言的权重"}
+          </p>
+        )}
+        {translating && (
+          <>
+            <p className="warn">
+              原文字幕及填写的上下文将发送至所选翻译服务。
+              {!Object.keys(caps.providers).length &&
+                "管理员尚未启用可用的翻译服务。"}
+            </p>
+            {!targetLang && (
+              <p className="error">
+                请展开自定义翻译参数，选择不同的目标语言。
+              </p>
+            )}
+            <details>
+              <summary>
+                自定义翻译参数 · {text(sourceLang)} →{" "}
+                {text(targetLang) || "请选择"} · {provider || "未配置"} ·{" "}
+                {tm || caps.providers[provider]?.default_model} · {text(tone)}
+              </summary>
+              <div className="grid">
+                {subtitle && !source && (
                   <Select
-                    title={text(k)}
-                    key={k}
-                    value={extra[k] ?? ""}
-                    options={f}
-                    blank="默认"
-                    change={set}
+                    title="字幕源语言"
+                    options={caps.translation_sources}
+                    value={lang}
+                    change={setLang}
                   />
-                ) : (
-                  <label key={k}>
-                    {text(k)}
-                    <input
-                      placeholder="默认"
-                      type="number"
-                      min={f.min}
-                      max={f.max}
-                      step={f.type === "integer" ? 1 : "any"}
-                      value={extra[k] ?? ""}
-                      onChange={(e) => set(e.target.value)}
-                    />
-                  </label>
-                );
-              })}
+                )}
+                <Select
+                  title="目标语言"
+                  options={caps.translation_targets.filter(
+                    (v: string) => v !== sourceLang,
+                  )}
+                  value={targetLang}
+                  change={setTarget}
+                  blank="请选择不同的目标语言"
+                />
+                <Select
+                  title="翻译服务"
+                  value={provider}
+                  options={Object.keys(caps.providers)}
+                  blank={provider ? undefined : "请选择"}
+                  change={(v) => {
+                    setProvider(v);
+                    setTm("");
+                  }}
+                />
+                <Select
+                  title="翻译模型"
+                  value={tm}
+                  options={caps.providers[provider]?.models || []}
+                  blank={
+                    "默认 · " +
+                    (caps.providers[provider]?.default_model ?? "无")
+                  }
+                  change={setTm}
+                />
+                <Select
+                  title="风格"
+                  value={tone}
+                  options={["standard", "contextual", "pornify"]}
+                  change={setTone}
+                />
+              </div>
+            </details>
+            <details className="film-context">
+              <summary>上下文信息（可选）</summary>
+              <p>仅用于当前任务，随任务记录保存。</p>
               <label>
-                <span>
-                  <input type="checkbox" defaultChecked name="signature" />{" "}
-                  保留引擎签名
-                </span>
+                影片标题
+                <input
+                  name="movie_title"
+                  defaultValue={tr0?.movie_title ?? ""}
+                  maxLength={512}
+                />
               </label>
-            </>
-          )}
-        </div>
-      </details>
+              <label>
+                人物名称
+                <textarea
+                  name="names"
+                  defaultValue={tr0?.names ?? ""}
+                  rows={2}
+                  maxLength={4096}
+                />
+              </label>
+              <label>
+                剧情简介
+                <textarea
+                  name="plot"
+                  defaultValue={tr0?.plot ?? ""}
+                  rows={3}
+                  maxLength={8192}
+                />
+              </label>
+            </details>
+            <TranslationTuning
+              values={tuning}
+              defaults={settings.translation}
+              change={(key, value) =>
+                setTuning({ ...tuning, [key]: value ?? undefined })
+              }
+            />
+          </>
+        )}
+        <details>
+          <summary>高级参数</summary>
+          <div className="grid">
+            <label>
+              优先级
+              <input
+                type="number"
+                name="priority"
+                defaultValue={reuse?.priority ?? 0}
+                min={-100}
+                max={100}
+              />
+            </label>
+            <label>
+              客户端标识
+              <input
+                name="client_id"
+                defaultValue={initial?.client_id ?? ""}
+                maxLength={128}
+              />
+            </label>
+            {!subtitle && (
+              <>
+                {Object.entries(pipe.parameters).map(
+                  ([k, f]: [string, any]) => {
+                    const set = (v: string) => {
+                      let next = { ...extra };
+                      if (!v) delete next[k];
+                      else next[k] = Array.isArray(f) ? v : Number(v);
+                      setExtra(next);
+                    };
+                    return Array.isArray(f) ? (
+                      <Select
+                        title={text(k)}
+                        key={k}
+                        value={extra[k] ?? ""}
+                        options={f}
+                        blank="默认"
+                        change={set}
+                      />
+                    ) : (
+                      <label key={k}>
+                        {text(k)}
+                        <input
+                          placeholder="默认"
+                          type="number"
+                          min={f.min}
+                          max={f.max}
+                          step={f.type === "integer" ? 1 : "any"}
+                          value={extra[k] ?? ""}
+                          onChange={(e) => set(e.target.value)}
+                        />
+                      </label>
+                    );
+                  },
+                )}
+                <label>
+                  <span>
+                    <input
+                      type="checkbox"
+                      defaultChecked={initial?.output?.signature ?? true}
+                      name="signature"
+                    />{" "}
+                    保留引擎签名
+                  </span>
+                </label>
+              </>
+            )}
+          </div>
+        </details>
+      </fieldset>
       {err && <p className="error">{err}</p>}
       <button
         className="primary"
@@ -573,7 +686,11 @@ function Submit({
           (translating && (!targetLang || !caps.providers[provider]))
         }
       >
-        {busy ? "正在提交…" : "加入队列"}
+        {busy
+          ? "正在提交…"
+          : batch.some((i) => i.error)
+            ? "重试失败文件"
+            : "加入队列"}
       </button>
     </form>
   );
@@ -600,6 +717,7 @@ function duration(value?: number | null) {
     .join(":");
 }
 function progress(t: Dict) {
+  if (t.held) return "已暂停";
   const p = t.progress,
     asr = p.transcription ?? p,
     tr = p.translation;
@@ -1175,8 +1293,24 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
     [term, type] = useState(""),
     [search, query] = useState(""),
     [page, offset] = useState(0),
-    [sort, order] = useState("created_at"),
-    [desc, direction] = useState(true),
+    [sort, order] = useState(() => {
+      try {
+        const k = localStorage.getItem("whisperjav.sort") || "";
+        if (
+          defaultColumns.includes(k) &&
+          !["eta", "tags", "progress", "elapsed"].includes(k)
+        )
+          return k;
+      } catch {}
+      return "created_at";
+    }),
+    [desc, direction] = useState(() => {
+      try {
+        return localStorage.getItem("whisperjav.desc") !== "false";
+      } catch {
+        return true;
+      }
+    }),
     [tick, refresh] = useState(0),
     [tab, change] = useState("任务详情"),
     [modal, open] = useState(""),
@@ -1184,6 +1318,14 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
     [err, error] = useState(""),
     [failure, fail] = useState(""),
     [collapsed, collapse] = useState(false);
+  useEffect(() => {
+    try {
+      localStorage.setItem("whisperjav.sort", sort);
+      localStorage.setItem("whisperjav.desc", String(desc));
+    } catch {}
+  }, [sort, desc]);
+  const [dropped, setDropped] = useState<File[]>([]);
+  const [tagMode, setTagMode] = useState("添加");
   const [dirty, setDirty] = useState(false);
   async function saveSettings(body: Dict) {
     pending(true);
@@ -1291,8 +1433,16 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
   }, [id, tick]);
   function show(name: string) {
     error("");
-    setSource(name === "追加翻译" || name === "编辑标签" ? task : undefined);
-    if (name === "编辑标签") setTagText(task!.tags.join(", "));
+    setDropped([]);
+    setSource(
+      ["追加翻译", "编辑标签", "修改参数重新提交", "重新提交"].includes(name)
+        ? task
+        : undefined,
+    );
+    if (name === "编辑标签") {
+      setTagMode("添加");
+      setTagText(multi ? "" : task!.tags.join(", "));
+    }
     setTargets(name ? selected : []);
     open(name);
   }
@@ -1346,18 +1496,36 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
     pending(true);
     error("");
     try {
-      const result = await api("tasks/" + source.id + "/tags", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          tags: parseTags(tagText),
-          expected_tags: source.tags,
-        }),
-      });
-      setDetail((prev) =>
-        prev?.id === result.id ? { ...prev, tags: result.tags } : prev,
-      );
-      show("");
+      const batchTags = targets.length > 1;
+      const tags = parseTags(tagText);
+      const jobs = targets;
+      const failed: Dict[] = [];
+      let reason = "";
+      for (const row of jobs) {
+        try {
+          const result = await api("tasks/" + row.id + "/tags", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              tags: !batchTags
+                ? tags
+                : tagMode === "添加"
+                  ? [...new Set([...row.tags, ...tags])]
+                  : row.tags.filter((name: string) => !tags.includes(name)),
+              expected_tags: row.tags,
+            }),
+          });
+          setDetail((prev) =>
+            prev?.id === result.id ? { ...prev, tags: result.tags } : prev,
+          );
+        } catch (ex) {
+          failed.push(row);
+          reason = String(ex);
+        }
+      }
+      if (failed.length)
+        error(failed.length + " 项更新失败，请刷新后检查。" + reason);
+      else show("");
       reload();
     } catch (ex) {
       error(String(ex));
@@ -1411,6 +1579,57 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
   const layout = useColumnOrder(defaultColumns);
   const [menu, setMenu] = useState<Menu>();
   const closeMenu = React.useCallback(() => setMenu(undefined), []);
+  async function copyValue(value: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+    } catch {
+      prompt("请复制以下内容", value);
+    }
+  }
+  async function adjust(action: string) {
+    const value =
+      action === "priority"
+        ? prompt("新优先级（-100 至 100）", String(task?.priority ?? 0))
+        : "";
+    if (value === null) return;
+    if (
+      action === "priority" &&
+      (!/^-?\d+$/.test(value) || Math.abs(Number(value)) > 100)
+    ) {
+      error("优先级必须是 -100 到 100 的整数");
+      return;
+    }
+    const failures = [];
+    for (const row of selected)
+      try {
+        await api("tasks/" + row.id + "/queue", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action,
+            priority: value ? Number(value) : undefined,
+          }),
+        });
+      } catch (e) {
+        failures.push(row.input_name + "：" + String(e));
+      }
+    error(failures.join("；"));
+    reload();
+  }
+  async function cloneTask() {
+    if (!source) return;
+    pending(true);
+    try {
+      const result = await api("tasks/" + source.id + "/resubmit", {
+        method: "POST",
+      });
+      submitted(result.id);
+    } catch (e) {
+      error(String(e));
+    } finally {
+      pending(false);
+    }
+  }
   function taskActions(inMenu: boolean) {
     return (
       <>
@@ -1426,7 +1645,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
         </button>
         <button
           role={inMenu ? "menuitem" : undefined}
-          disabled={multi || !task}
+          disabled={!task}
           onClick={() => show("编辑标签")}
         >
           <Icon name="tags" />
@@ -1511,6 +1730,9 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
             向右移动一列
           </button>
           <hr />
+          <button role="menuitem" onClick={() => show("显示列")}>
+            选择显示列
+          </button>
           <button role="menuitem" onClick={layout.reset}>
             恢复默认列顺序
           </button>
@@ -1542,6 +1764,47 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
               </button>
             ))}
             <hr />
+          </>
+        )}
+        {selected.length > 0 &&
+          selected.every((t) => t.status === "queued") && (
+            <>
+              {Object.entries({
+                front: "移至队首",
+                back: "移至队尾",
+                priority: "修改优先级",
+                pause: "暂停任务",
+                resume: "恢复任务",
+              }).map(([k, label]) => (
+                <button role="menuitem" key={k} onClick={() => adjust(k)}>
+                  {label}
+                </button>
+              ))}
+              <hr />
+            </>
+          )}
+        {!multi && task && (
+          <>
+            {terminal(task) &&
+              task.input_available &&
+              ["重新提交", "修改参数重新提交"].map((label) => (
+                <button role="menuitem" key={label} onClick={() => show(label)}>
+                  {label}
+                </button>
+              ))}
+            <button role="menuitem" onClick={() => copyValue(task.id)}>
+              复制任务 ID
+            </button>
+            <button
+              role="menuitem"
+              onClick={() =>
+                copyValue(
+                  JSON.stringify({ ...task.request, tags: task.tags }, null, 2),
+                )
+              }
+            >
+              复制任务参数
+            </button>
           </>
         )}
         {taskActions(true)}
@@ -1698,15 +1961,31 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
           ))}
         </aside>
         <div className="pane">
-          <div className="tableScroll">
-            <table aria-label="任务列表">
+          <div
+            className="tableScroll"
+            onDragOver={(e) => {
+              if (e.dataTransfer.types.includes("Files")) e.preventDefault();
+            }}
+            onDrop={(e) => {
+              if (!e.dataTransfer.files.length) return;
+              e.preventDefault();
+              if (caps) {
+                show("提交任务");
+                setDropped(Array.from(e.dataTransfer.files));
+              }
+            }}
+          >
+            <table aria-label="任务列表" style={{ minWidth: layout.width }}>
               <thead>
                 <tr>
                   {layout.order.map((k) => {
                     const title = columns[k].title;
-                    const sortable = !["tags", "progress", "elapsed"].includes(
-                      k,
-                    );
+                    const sortable = ![
+                      "tags",
+                      "progress",
+                      "elapsed",
+                      "eta",
+                    ].includes(k);
                     return (
                       <th
                         key={k}
@@ -1733,6 +2012,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
                             : undefined
                         }
                       >
+                        {layout.handle(k)}
                         {sortable ? (
                           <button
                             onClick={() => {
@@ -1835,7 +2115,18 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
           <div className="pager">
             共 {list.total} 项{" "}
             {ids.length > 0 && (
-              <span aria-live="polite">已选 {ids.length} 项</span>
+              <span aria-live="polite">
+                已选 {ids.length} 项
+                {selected.some((t) => t.effective.media_seconds)
+                  ? " · 媒体 " +
+                    duration(
+                      selected.reduce(
+                        (n, t) => n + (t.effective.media_seconds ?? 0),
+                        0,
+                      ),
+                    )
+                  : ""}
+              </span>
             )}{" "}
             <span className="spacer" />
             {list.total > size && (
@@ -1950,12 +2241,30 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
           }}
           busy={busy}
         >
-          {modal === "调度管理" ? (
+          {modal === "显示列" ? (
+            <section className="grid">
+              {defaultColumns.map((k) => (
+                <label key={k}>
+                  <input
+                    type="checkbox"
+                    checked={layout.order.includes(k)}
+                    disabled={k === "name"}
+                    onChange={() => layout.toggle(k)}
+                  />
+                  {columns[k].title}
+                </label>
+              ))}
+            </section>
+          ) : modal === "调度管理" ? (
             <Scheduler status={status!} reload={reload} />
-          ) : modal === "提交任务" || modal === "追加翻译" ? (
+          ) : modal === "修改参数重新提交" ||
+            modal === "提交任务" ||
+            modal === "追加翻译" ? (
             <Submit
               tagIndex={tagIndex}
-              source={source}
+              dropped={dropped}
+              reuse={modal === "修改参数重新提交" ? source : undefined}
+              source={modal === "追加翻译" ? source : undefined}
               caps={caps!}
               settings={settings!}
               done={submitted}
@@ -1963,7 +2272,19 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
             />
           ) : modal === "编辑标签" && source ? (
             <form onSubmit={saveTags} className="editTags">
-              <b>{source.input_name}</b>
+              {targets.length > 1 ? (
+                <>
+                  <b>已选 {targets.length} 项</b>
+                  <Select
+                    title="操作"
+                    options={["添加", "移除"]}
+                    value={tagMode}
+                    change={setTagMode}
+                  />
+                </>
+              ) : (
+                <b>{source.input_name}</b>
+              )}
               <TagInput value={tagText} change={setTagText} index={tagIndex} />
               <p>
                 最多 32 个标签，每个最多 64 个字符。留空保存可清除全部标签。
@@ -2008,20 +2329,22 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
                 </ul>
               )}
               <p>
-                {modal === "清理任务"
-                  ? "将永久移除任务记录、上传副本和所有字幕。本地文件不受影响。"
-                  : modal === "取消任务"
-                    ? "确认停止所选任务？取消后如需再次处理，请重新提交。"
-                    : modal === "重试翻译"
-                      ? "将原文字幕重新发送到已配置的翻译服务。"
-                      : "将使用原参数重新排队执行。"}
+                {modal === "重新提交"
+                  ? "按原请求创建新任务，未指定的参数采用当前默认值。涉及翻译时可能产生费用。"
+                  : modal === "清理任务"
+                    ? "将永久移除任务记录、上传副本和所有字幕。本地文件不受影响。"
+                    : modal === "取消任务"
+                      ? "确认停止所选任务？取消后如需再次处理，请重新提交。"
+                      : modal === "重试翻译"
+                        ? "将原文字幕重新发送到已配置的翻译服务。"
+                        : "将使用原参数重新排队执行。"}
               </p>
               {err && <p className="error">{err}</p>}
               <div className="buttons">
                 <button
                   className={modal === "清理任务" ? "danger" : "primary"}
                   disabled={busy || !targets.length}
-                  onClick={action}
+                  onClick={modal === "重新提交" ? cloneTask : action}
                 >
                   确认{modal}
                 </button>

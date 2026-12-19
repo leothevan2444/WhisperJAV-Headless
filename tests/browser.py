@@ -351,7 +351,7 @@ with tempfile.TemporaryDirectory() as tmp:
             expect(selected).to_have_count(3)
             rows.nth(1).click(button="right")
             expect(selected).to_have_count(3)
-            expect(page.get_by_role("menuitem", name="编辑标签")).to_be_disabled()
+            expect(page.get_by_role("menuitem", name="编辑标签")).to_be_enabled()
             page.get_by_role("menuitem", name="清理任务").click()
             expect(page.locator("dialog li")).to_have_count(3)
             click("返回")
@@ -444,6 +444,37 @@ with tempfile.TemporaryDirectory() as tmp:
             click("清理任务")
             click("确认清理任务")
             expect(rows).to_have_count(0)
+            click("调度管理")
+            click("暂停调度")
+            expect(page.locator("dialog h2").first).to_contain_text("暂停调度")
+            page.keyboard.press("Escape")
+            page.locator("nav").get_by_text("提交任务").click()
+            page.get_by_label("音频或视频").set_input_files(
+                [
+                    {"name": name, "mimeType": "audio/wav", "buffer": wav()}
+                    for name in ["a.wav", "b.wav"]
+                ]
+            )
+            click("加入队列")
+            expect(rows).to_have_count(2)
+            rows.first.click(button="right")
+            page.get_by_role("menuitem", name="暂停任务").click()
+            expect(rows.first).to_contain_text("已暂停")
+            rows.first.click(button="right")
+            page.get_by_role("menuitem", name="恢复任务").click()
+            expect(rows.first).not_to_contain_text("已暂停")
+            click("调度管理")
+            click("恢复调度")
+            expect(page.locator("dialog h2").first).to_contain_text("正常调度")
+            page.keyboard.press("Escape")
+            expect(page.locator("tbody .badge.succeeded")).to_have_count(
+                2, timeout=12000
+            )
+            rows.first.click(button="right")
+            page.get_by_role("menuitem", name="修改参数重新提交").click()
+            page.get_by_label("字幕格式").select_option("srt")
+            click("加入队列")
+            expect(rows).to_have_count(3)
             browser.close()
     finally:
         server.should_exit = True

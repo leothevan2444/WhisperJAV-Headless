@@ -1,5 +1,6 @@
 import fcntl
 import json
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -84,6 +85,29 @@ class Store:
             c.exec_driver_sql("UPDATE tasks SET body=? WHERE id=?", (dump(t), id))
         return t
 
+    def adjust(self, id, change):
+        t = self.get(id)
+        require(t["status"] == "queued", "只能调整等待中的任务", 409)
+        action = change.action
+        if action in ("pause", "resume"):
+            t["held"] = action == "pause"
+        else:
+            t.pop("front", None)
+            if action == "priority":
+                require(change.priority is not None, "需要指定优先级")
+                t["priority"] = change.priority
+            elif action == "front":
+                t.update(priority=100, front=-time.time_ns())
+            else:
+                t.update(priority=-100, queued_at=now())
+        with self.db.begin() as c:
+            result = c.exec_driver_sql(
+                "UPDATE tasks SET priority=?, queued_at=?,body=? WHERE id=? AND status='queued'",
+                (t["priority"], t["queued_at"], dump(t), id),
+            )
+            require(result.rowcount, "任务已开始", 409)
+        return t
+
     def related(self, id, table):
         return [
             json.loads(r[0])
@@ -120,7 +144,7 @@ class Store:
         return [
             json.loads(r[0])
             for r in self.rows(
-                "SELECT body FROM tasks WHERE status NOT IN ('succeeded','failed','canceled') ORDER BY priority DESC,queued_at,seq"
+                "SELECT body FROM tasks WHERE status NOT IN ('succeeded','failed','canceled') ORDER BY priority DESC,coalesce(json_extract(body,'$.front'),0),queued_at,seq"
             )
         ]
 
@@ -142,7 +166,17 @@ class Store:
         )
 
     def tasks(
-        self, status, limit, offset, search, sort, descending, task_type, tag=None
+        self,
+        status,
+        limit,
+        offset,
+        search,
+        sort,
+        descending,
+        task_type,
+        tag=None,
+        task_id=None,
+        client_id=None,
     ):
         columns = {
             "created_at": "seq",
@@ -159,6 +193,12 @@ class Store:
         require(sort in columns, "排序列无效")
         where = " WHERE (? IS NULL OR status=?)"
         args = [status, status]
+        if task_id is not None:
+            where += " AND id=?"
+            args.append(task_id)
+        if client_id is not None:
+            where += " AND json_extract(body,'$.request.client_id')=?"
+            args.append(client_id)
         if task_type:
             where += " AND json_extract(body,'$.task_type')=?"
             args.append(task_type)
@@ -241,6 +281,9 @@ class Store:
 
     def write(self, c, t, status, stage, **kw):
         ts = now()
+        if status != "queued":
+            t.pop("front", None)
+            t.pop("held", None)
         if status == "queued" and t.get("status") != "running":
             t.update(
                 error=None,

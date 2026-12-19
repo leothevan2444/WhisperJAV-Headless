@@ -925,3 +925,28 @@ th[draggable] button:active {
 .ops p {
   line-height: 1.6;
 }
+.submitFields {
+  display: contents;
+}
+.uploadList {
+  max-height: 140px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+th {
+  position: relative;
+}
+.resize {
+  position: absolute;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  touch-action: none;
+  z-index: 1;
+}
+.resize:hover {
+  background: var(--blue);
+}

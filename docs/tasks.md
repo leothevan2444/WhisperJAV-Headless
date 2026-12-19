@@ -255,3 +255,10 @@ done
 ```
 
 只想获取索引时访问 GET /tasks/{id}/artifacts。POST /tasks/{id}/cancel 可取消排队或执行中的任务，整理产物期间不可取消。POST /tasks/{id}/retry 仅用于失败任务，沿用任务 ID 并增加 attempt。详情中 translation_retry 为 true 时仅重试翻译，否则需要输入仍可用。DELETE /tasks/{id} 清除终态任务、上传副本和产物。以上相对地址均以 /api/v1 为前缀。
+
+### 队列与复用输入（v0.9.0）
+
+- PATCH /tasks/{id}/queue 只调整等待中的任务，JSON 示例 `{"action":"priority","priority":20}`。front 置顶并设为 100，back 置尾并设为 -100，priority 调整为 -100 至 100。调整不会抢占已经运行的进程。pause / resume 切换 held，暂停时仍计入 queued，维护前请恢复或取消挂起任务。列表排序独立于调度顺序。
+- POST /tasks/{id}/resubmit 从已结束任务复用保留的上传文件，支持 Idempotency-Key。无请求体时沿用原请求，传 JSON 时按原任务种类接受完整的转写或字幕翻译参数，省略的参数按当前服务配置解析。标签默认继承，传空数组清除。返回 202 和新任务，source_task_id 指向来源。上传目录须支持硬链接，原任务删除后新输入仍有效。统计目录占用时共享文件可能重复计数。
+- GET /tasks 的 task_id、client_id 是精确筛选条件，可与其他筛选叠加。
+- Web 界面支持一次选择同类文件或拖入任务列表，按顺序逐个上传。批量上传期间显示单文件进度，部分失败时仅重试失败项。表头边界支持拖动调整和双击适配当前页内容，右键表头选择显示列。多选后可批量增删标签。选中项的媒体时长仅合计已知部分。

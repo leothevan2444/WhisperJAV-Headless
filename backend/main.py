@@ -23,6 +23,7 @@ from .progress import snapshot
 from .runtime import Runtime
 from .schema import (
     AppendTranslation,
+    QueueChange,
     Submit,
     SubtitleUpload,
     TaskTags,
@@ -124,7 +125,7 @@ def create_app(cfg=None, engine=None):
     rt = None
     app = FastAPI(
         title="WhisperJAV Headless",
-        version="0.8.0",
+        version="0.9.0",
         lifespan=lifetime,
         docs_url=None,
         redoc_url=None,
@@ -362,6 +363,8 @@ def create_app(cfg=None, engine=None):
         ),
         limit: int = Query(50, ge=1, le=200),
         offset: int = Query(0, ge=0),
+        task_id: str | None = None,
+        client_id: str | None = None,
         search: str = Query("", max_length=256),
         sort: str = Query(
             "created_at",
@@ -370,7 +373,16 @@ def create_app(cfg=None, engine=None):
         descending: bool = True,
     ):
         total, tasks = rt.db.tasks(
-            status, limit, offset, search, sort, descending, task_type, tag
+            status,
+            limit,
+            offset,
+            search,
+            sort,
+            descending,
+            task_type,
+            tag,
+            task_id,
+            client_id,
         )
         return dict(total=total, items=[snapshot(t) for t in tasks])
 
@@ -396,6 +408,74 @@ def create_app(cfg=None, engine=None):
             translation_retry=t["status"] == "failed" and rt.translation_retry(t),
             can_translate=t["status"] in FINAL and rt.has_original(t),
         )
+
+    @app.patch(API + "/tasks/{id}/queue")
+    async def adjust(id: str, body: QueueChange):
+        require(
+            rt.mode != "maintenance" or body.action != "pause",
+            "维护中不能暂停任务",
+            409,
+        )
+        return rt.db.adjust(id, body)
+
+    @app.post(
+        API + "/tasks/{id}/resubmit",
+        status_code=202,
+        summary="复用保留的输入，创建独立任务",
+    )
+    async def resubmit(id: str, request: Request, body: dict | None = None):
+        key = idempotency(request)
+        digest = hashlib.sha256(
+            json.dumps(["resubmit", id, body], sort_keys=True).encode()
+        ).hexdigest()
+        if prior := rt.db.existing(key, digest):
+            return prior
+        old = rt.db.get(id)
+        require(
+            old["status"] in FINAL and rt.input_available(old),
+            "需要已结束且保留输入的任务",
+            409,
+        )
+        rt.admit()
+        subtitle = old["task_type"] == "translate"
+        model = SubtitleUpload if subtitle else Submit
+        options = old["request"].copy() if body is None else body.copy()
+        options.setdefault("tags", old["tags"])
+        try:
+            q = model.model_validate(options)
+        except ValidationError as ex:
+            raise RequestValidationError(ex.errors()) from ex
+        if subtitle:
+            effective = rt.engine.prepare_translation(
+                q, q.language or old["effective"]["language"]
+            )
+        else:
+            effective = rt.engine.prepare(q)
+            effective["media_seconds"] = old["effective"].get("media_seconds")
+        new_id = uuid.uuid4().hex
+        folder = rt.root / "uploads" / new_id
+        src = rt.upload(old)
+        try:
+            folder.mkdir(parents=True)
+            # Immutable uploads share blocks but each task has its own lifetime.
+            (folder / src.name).hardlink_to(src)
+            return rt.db.create(
+                new_id,
+                q,
+                effective,
+                old["input_name"],
+                key,
+                digest,
+                task_type=old["task_type"],
+                source_task_id=id,
+            )
+        except BaseException as exc:
+            shutil.rmtree(folder, ignore_errors=True)
+            if isinstance(exc, OSError):
+                raise HTTPException(
+                    503, "复用输入失败，请检查数据盘硬链接支持"
+                ) from exc
+            raise
 
     @app.get(API + "/tags", summary="列出正在使用的标签和任务数")
     async def tags():

@@ -120,7 +120,7 @@ class Runtime:
         used = Counter(slot for _, slot, _ in self.active.values())
         for t in self.db.pending():
             id = t["id"]
-            if id in self.active:
+            if id in self.active or t.get("held"):
                 continue
             tr = t["stage"] == "waiting_translation"
             if t["status"] != "queued":

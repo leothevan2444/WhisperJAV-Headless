@@ -16,6 +16,99 @@ export function useColumnOrder(defaults: string[]) {
     }
     return defaults;
   });
+  const [prefs, setPrefs] = useState<{
+    widths: Record<string, number>;
+    hidden: string[];
+  }>(() => {
+    try {
+      const saved = JSON.parse(
+        localStorage.getItem(storageKey + ".view") ?? "null",
+      );
+      if (saved && Array.isArray(saved.hidden) && saved.widths)
+        return {
+          ...saved,
+          hidden: saved.hidden.filter((k: string) => k !== "name"),
+        };
+    } catch {}
+    return { widths: {}, hidden: [] };
+  });
+  function persist(next: typeof prefs) {
+    setPrefs(next);
+    try {
+      localStorage.setItem(storageKey + ".view", JSON.stringify(next));
+    } catch {}
+  }
+  const visible = order.filter((k) => !prefs.hidden.includes(k));
+  function toggle(key: string) {
+    persist({
+      ...prefs,
+      hidden: visible.includes(key)
+        ? [...prefs.hidden, key]
+        : prefs.hidden.filter((k) => k !== key),
+    });
+  }
+  const sizes: Record<string, number> = {
+    name: 250,
+    task_type: 65,
+    stage: 150,
+    model: 140,
+    priority: 72,
+    device: 72,
+    language: 132,
+    progress: 180,
+    tags: 130,
+    created_at: 168,
+  };
+  const width = visible.reduce(
+    (sum, k) => sum + (prefs.widths[k] ?? sizes[k] ?? 92),
+    0,
+  );
+  function resize(key: string, value: number) {
+    persist({
+      ...prefs,
+      widths: { ...prefs.widths, [key]: Math.max(55, Math.min(950, value)) },
+    });
+  }
+  function handle(key: string) {
+    return (
+      <span
+        className="resize"
+        draggable
+        onDragStart={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+        }}
+        onDoubleClick={(e) => {
+          const th = e.currentTarget.parentElement as HTMLTableCellElement;
+          const rows = Array.from(th.closest("table")!.rows);
+          const ctx = document.createElement("canvas").getContext("2d")!;
+          ctx.font = getComputedStyle(th).font || "14px sans-serif";
+          resize(
+            key,
+            Math.max(
+              ...rows.map(
+                (row) =>
+                  ctx.measureText(row.cells[th.cellIndex].innerText).width + 38,
+              ),
+            ),
+          );
+        }}
+        onPointerDown={(e) => {
+          if (e.button !== 0) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const node = e.currentTarget,
+            x = e.clientX,
+            w = node.parentElement!.offsetWidth;
+          node.setPointerCapture(e.pointerId);
+          node.onpointermove = (move) => resize(key, w + move.clientX - x);
+          node.onlostpointercapture = () => {
+            node.onpointermove = null;
+          };
+        }}
+      />
+    );
+  }
   const [drag, setDrag] = useState<string>();
   const [target, setTarget] = useState<string>();
   function save(keys: string[]) {
@@ -27,7 +120,8 @@ export function useColumnOrder(defaults: string[]) {
     }
   }
   function move(key: string, to: number) {
-    if (to < 0 || to >= order.length || order[to] === key) return;
+    if (to < 0 || to >= visible.length || visible[to] === key) return;
+    to = order.indexOf(visible[to]);
     const next = order.filter((k) => k !== key);
     next.splice(to, 0, key);
     save(next);
@@ -55,23 +149,36 @@ export function useColumnOrder(defaults: string[]) {
       onDrop: (e) => {
         if (drag) {
           e.preventDefault();
-          move(drag, order.indexOf(key));
+          move(drag, visible.indexOf(key));
           clear();
         }
       },
       onDragEnd: clear,
-      style:
-        drag && target === key && drag !== key
+      style: {
+        width: prefs.widths[key],
+        ...(drag && target === key && drag !== key
           ? {
               boxShadow:
                 "inset " +
                 (order.indexOf(drag) < order.indexOf(key) ? "-3" : "3") +
                 "px 0 var(--blue)",
             }
-          : undefined,
+          : {}),
+      },
     };
   }
-  return { order, header, move, reset: () => save(defaults) };
+  return {
+    order: visible,
+    header,
+    handle,
+    width,
+    move,
+    toggle,
+    reset: () => {
+      save(defaults);
+      persist({ hidden: [], widths: {} });
+    },
+  };
 }
 
 export type MenuPosition = { x: number; y: number; anchor: HTMLElement };

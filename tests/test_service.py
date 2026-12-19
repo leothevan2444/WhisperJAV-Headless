@@ -1523,3 +1523,36 @@ def test_recovery_limit(env):
         assert t["status"] == ("queued" if n == 1 else "failed")
         assert t["attempt"] == 2
     rt.db.close()
+
+
+def test_queue_and_reuse(client):
+    rt = client.app.state.runtime
+    rt.set_mode("paused")
+    a = submit(client, {"client_id": "clip", "tags": ["x"]})
+    b = submit(client, {"client_id": "clipB"})
+    route = url + "/" + b["id"] + "/queue"
+    for action in ("front", "pause", "resume", "back", "priority"):
+        assert (
+            client.patch(route, json={"action": action, "priority": 7}).status_code
+            == 200
+        )
+        items = rt.db.pending()
+        if action == "front":
+            assert items[0]["id"] == b["id"]
+        elif action == "back":
+            assert items[-1]["id"] == b["id"]
+    assert items[0]["priority"] == 7
+    assert client.get(url, params={"client_id": "clip"}).json()["total"] == 1
+    rt.set_mode("normal")
+    assert wait(client, b)["status"] == "succeeded"
+    assert client.patch(route, json={"action": "pause"}).status_code == 409
+    assert wait(client, a)["status"] == "succeeded"
+    link = url + "/" + a["id"]
+    clone = client.post(
+        link + "/resubmit", json={"priority": 3, "output": {"format": "both"}}
+    )
+    assert clone.status_code == 202, clone.text
+    assert clone.json()["source_task_id"] == a["id"]
+    assert clone.json()["tags"] == ["x"]
+    assert client.delete(link).is_success
+    assert len(wait(client, clone.json())["artifacts"]) == 2

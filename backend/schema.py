@@ -276,6 +276,11 @@ Tags = Annotated[
 ]
 
 
+class QueueChange(Strict):
+    action: Literal["front", "back", "pause", "resume", "priority"]
+    priority: int | None = Field(None, ge=-100, le=100)
+
+
 class TaskTags(Strict):
     tags: Tags
     expected_tags: Tags | None = None
