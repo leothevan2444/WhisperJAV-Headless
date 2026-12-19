@@ -89,6 +89,11 @@ class Guard:
         async def limited():
             nonlocal size
             message = await receive()
+            if scope["path"] in (
+                API + "/transcribe",
+                API + "/translate",
+            ) and message.get("body"):
+                req.app.state.runtime.admit(len(message["body"]))
             size += len(message.get("body", b""))
             require(size <= limit, "请求过大", 413)
             return message
@@ -119,7 +124,7 @@ def create_app(cfg=None, engine=None):
     rt = None
     app = FastAPI(
         title="WhisperJAV Headless",
-        version="0.7.0",
+        version="0.8.0",
         lifespan=lifetime,
         docs_url=None,
         redoc_url=None,
@@ -166,6 +171,10 @@ def create_app(cfg=None, engine=None):
     async def status():
         return dict(
             headless_version=app.version,
+            scheduler=rt.mode,
+            disk=rt.disk(),
+            drained=not rt.active and not rt.db.pending(),
+            settings_revision=app.state.settings.revision,
             counts=rt.db.counts(),
             by_type=rt.db.by_type(),
             waiting=rt.db.waiting(),
@@ -224,6 +233,7 @@ def create_app(cfg=None, engine=None):
         )
         if "tags" not in q.model_fields_set:
             q.tags = source["tags"].copy()
+        rt.admit(rt.originals(source).stat().st_size)
         effective = rt.engine.prepare_translation(q, lang)
         task_id = uuid.uuid4().hex
         folder = rt.root / "uploads" / task_id
@@ -248,6 +258,7 @@ def create_app(cfg=None, engine=None):
             raise
 
     async def submit(request: Request, kind: TaskType):
+        rt.admit(int(request.headers.get("content-length", 0)))
         subtitle = kind == "translate"
         key = idempotency(request)
         task_id = uuid.uuid4().hex
@@ -287,10 +298,12 @@ def create_app(cfg=None, engine=None):
                 require(
                     file.size is not None and file.size <= limit, "上传超过限制", 413
                 )
+                rt.admit(file.size)
                 folder.mkdir(parents=True)
                 path = folder / (("uploaded" if subtitle else "source") + ext)
                 with path.open("xb") as f:
                     while chunk := await file.read(1024 * 1024):
+                        rt.admit(len(chunk))
                         digest.update(chunk)
                         await asyncio.to_thread(f.write, chunk)
                 digest.update(ext.encode())
@@ -310,6 +323,7 @@ def create_app(cfg=None, engine=None):
                 e["media_seconds"] = media_seconds
             if prior := rt.db.existing(key, fingerprint):
                 return prior
+            rt.admit()
             t = rt.db.create(
                 task_id,
                 q,

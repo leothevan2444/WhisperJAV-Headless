@@ -908,3 +908,20 @@ th[draggable] button:active {
   border: 0;
   border-top: 1px solid var(--line);
 }
+.ops {
+  width: min(600px, 100%);
+  padding: 4px 12px 14px;
+}
+.ops .buttons {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  margin: 10px 0;
+}
+.ops h2 {
+  font-size: 14px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 6px;
+}
+.ops p {
+  line-height: 1.6;
+}

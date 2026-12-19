@@ -32,11 +32,13 @@ class Storage(Strict):
     data_dir: Path
     models_dir: Path
     cache_dir: Path
+    min_free_mb: int = Field(1024, ge=0)
     max_upload_mb: PositiveInt = 2048
 
 
 class Execution(Strict):
     device: Literal["cpu", "cuda", "auto"] = "cpu"
+    recovery_attempts: int = Field(0, ge=0, le=10)
     max_cpu_tasks: PositiveInt = 1
     max_gpu_tasks: PositiveInt = 1
     max_translation_tasks: PositiveInt = 1

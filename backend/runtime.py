@@ -33,6 +33,8 @@ class Runtime:
         self.cfg = c
         self.root = c.storage.data_dir
         self.db = Store(self.root / "database")
+        rows = self.db.rows("SELECT value FROM controls WHERE name='scheduler'")
+        self.mode = rows[0][0] if rows else "normal"
         self.engine = engine or Engine(c)
         self.active = {}
         self.probe_lock = asyncio.Lock()
@@ -69,6 +71,28 @@ class Runtime:
     def originals(self, t):
         return self.folder(t) / "original.srt"
 
+    def set_mode(self, mode):
+        with self.db.db.begin() as conn:
+            conn.exec_driver_sql(
+                "INSERT OR REPLACE INTO controls VALUES('scheduler',?)", (mode,)
+            )
+        self.mode = mode
+
+    def disk(self):
+        usage = shutil.disk_usage(self.root)
+        floor = self.cfg.storage.min_free_mb * 1024**2
+        return dict(
+            free=usage.free,
+            total=usage.total,
+            reserve=floor,
+            blocked=usage.free < floor,
+        )
+
+    def admit(self, size=0):
+        require(self.mode != "maintenance", "维护中，暂不接受新任务", 503)
+        disk = self.disk()
+        require(disk["free"] >= disk["reserve"] + size, "数据盘可用空间不足", 507)
+
     def recover(self):
         # Only reap private UUID upload directories that have no committed task.
         known = {row[0] for row in self.db.rows("SELECT id FROM tasks")}
@@ -84,8 +108,15 @@ class Runtime:
                 self.db.set(t, "canceled", "canceled")
             else:
                 self.db.set(t, "failed", "interrupted", error="service_interrupted")
+                if t.get("recoveries", 0) < self.cfg.execution.recovery_attempts and (
+                    self.input_available(t) or self.translation_retry(t)
+                ):
+                    t["recoveries"] = t.get("recoveries", 0) + 1
+                    self.requeue(t)
 
     def schedule(self):
+        if self.mode == "paused" or self.disk()["blocked"]:
+            return
         used = Counter(slot for _, slot, _ in self.active.values())
         for t in self.db.pending():
             id = t["id"]
@@ -93,6 +124,8 @@ class Runtime:
                 continue
             tr = t["stage"] == "waiting_translation"
             if t["status"] != "queued":
+                continue
+            if self.mode == ("pause_translation" if tr else "pause_asr"):
                 continue
             slot = "translation" if tr else t["effective"]["device"]
             if used[slot] >= self.limits[slot]:
@@ -177,6 +210,10 @@ class Runtime:
             "只能重试已失败的任务",
             409,
         )
+        self.admit()
+        return self.requeue(t)
+
+    def requeue(self, t):
         tr = self.translation_retry(t)
         require(tr or self.input_available(t), "输入已清理", 409)
         t["attempt"] += 1
@@ -516,8 +553,9 @@ class Runtime:
         except asyncio.CancelledError:
             if t["status"] == "canceling":
                 self.db.set(t, "canceled", "canceled")
-            else:
+            elif not self.stopping:
                 self.db.set(t, "failed", "interrupted", error="service_interrupted")
+            # During shutdown leave running attempts for startup recovery.
         except Exception as ex:
             reason = (
                 "timeout"

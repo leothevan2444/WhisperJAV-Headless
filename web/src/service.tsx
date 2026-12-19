@@ -110,7 +110,8 @@ export function ServiceEditor({
         <input
           type="number"
           required
-          min={1}
+          min={["min_free_mb", "recovery_attempts"].includes(k) ? 0 : 1}
+          max={k === "recovery_attempts" ? 10 : undefined}
           step={1}
           value={current[section][k]}
           onChange={(e) =>
@@ -209,7 +210,11 @@ export function ServiceEditor({
                 max_gpu_tasks: "GPU 最大并发",
                 max_translation_tasks: "翻译最大并发",
               })}
-              {numbers("storage", { max_upload_mb: "上传上限 (MiB)" })}
+              {numbers("storage", {
+                max_upload_mb: "上传上限 (MiB)",
+                min_free_mb: "数据盘保留 (MiB)",
+              })}
+              {numbers("execution", { recovery_attempts: "中断自动恢复次数" })}
               <Choice
                 label="日志级别"
                 items={["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]}
@@ -217,7 +222,10 @@ export function ServiceEditor({
                 set={(v) => edit((s) => (s.logging.level = v))}
               />
             </div>
-            <p>降低并发不会中断正在运行的任务。线程数仅对新任务生效。</p>
+            <p>
+              降低并发不会中断正在运行的任务。线程数仅对新任务生效。中断恢复 0
+              表示关闭，最多 10 次，重新翻译可能重复计费。
+            </p>
             <h2>超时（秒）</h2>
             <div className="grid">
               {numbers("execution", {

@@ -36,6 +36,7 @@ router = APIRouter(
 
 
 class Upload(Strict):
+    min_free_mb: int = Field(1024, ge=0)
     max_upload_mb: PositiveInt
 
 
@@ -193,13 +194,14 @@ class ServiceSettings:
             include={"execution", "retention", "defaults", "logging"}
         ) | dict(
             revision=self.revision,
-            storage={"max_upload_mb": c.storage.max_upload_mb},
+            storage=c.storage.model_dump(include={"max_upload_mb", "min_free_mb"}),
             translation=tr,
         )
 
     def apply(self, form):
         self.revision = form.revision
         c = self.rt.cfg
+        c.storage.min_free_mb = form.storage.min_free_mb
         c.storage.max_upload_mb = form.storage.max_upload_mb
         c.defaults = form.defaults
         c.execution = form.execution
@@ -318,3 +320,54 @@ async def models(request: Request, body: ModelQuery):
     except (OSError, ValueError, TypeError, AttributeError, TimeoutError):
         require(False, "未能获取模型列表，请检查地址、密钥和网络，或手动输入模型", 502)
     return {"models": result}
+
+
+class Scheduler(Strict):
+    mode: Literal["normal", "paused", "pause_asr", "pause_translation", "maintenance"]
+    cancel_active: bool = False
+
+
+@router.post("/scheduler")
+async def scheduler(request: Request, body: Scheduler):
+    rt = request.app.state.runtime
+    require(
+        not body.cancel_active or body.mode == "paused", "停止运行任务前必须暂停调度"
+    )
+    rt.set_mode(body.mode)
+    stopped = []
+    if body.cancel_active:
+        for task, (_, _, t) in list(rt.active.items()):
+            if t["status"] == "running" and t["stage"] not in (
+                "validating",
+                "finalizing",
+            ):
+                rt.cancel(task)
+                stopped.append(task)
+    return dict(mode=rt.mode, canceling=stopped)
+
+
+def usage(root):
+    size = 0
+    for base, _, names in os.walk(root):
+        for name in names:
+            try:
+                size += (Path(base) / name).lstat().st_size
+            except OSError:
+                continue
+    return size
+
+
+@router.get("/storage")
+async def storage(request: Request):
+    rt = request.app.state.runtime
+    dirs = {key: rt.root / key for key in ("uploads", "tasks", "database")}
+    dirs["cache"] = rt.cfg.storage.cache_dir
+    return dict(
+        usage=await asyncio.to_thread(lambda: {k: usage(v) for k, v in dirs.items()})
+    )
+
+
+@router.post("/storage/sweep")
+async def sweep(request: Request):
+    request.app.state.runtime.sweep()
+    return await storage(request)

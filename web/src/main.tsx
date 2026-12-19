@@ -1052,6 +1052,111 @@ function App() {
     return <Login refresh={access.refresh} />;
   return <Workspace access={access} />;
 }
+const modes: Record<string, string> = {
+  normal: "正常调度",
+  paused: "暂停调度",
+  pause_asr: "暂停转写",
+  pause_translation: "暂停翻译",
+  maintenance: "维护模式",
+};
+function Scheduler({ status, reload }: { status: Dict; reload: () => void }) {
+  const [error, fail] = useState(""),
+    [busy, setBusy] = useState(false),
+    [usage, setUsage] = useState<Dict>();
+  const gib = (n: number) => (n / 1024 ** 3).toFixed(2) + " GiB";
+  async function run(path: string, body?: Dict) {
+    setBusy(true);
+    fail("");
+    try {
+      const result = await api(
+        "admin/" + path,
+        body
+          ? {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(body),
+            }
+          : {},
+      );
+      if (result.usage) setUsage(result.usage);
+      reload();
+    } catch (e) {
+      fail(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <section className="ops">
+      <h2>
+        {modes[status.scheduler]} ·{" "}
+        {status.drained ? "队列已空" : "仍有未完成任务"}
+      </h2>
+      <p>
+        暂停只阻止领取新阶段。维护模式拒收新任务，继续处理已有队列。重启后保留当前模式。
+      </p>
+      <div className="buttons">
+        {Object.entries(modes).map(([mode, name]) => (
+          <button
+            key={mode}
+            disabled={busy || mode === status.scheduler}
+            onClick={() => run("scheduler", { mode })}
+          >
+            {mode === "normal" ? "恢复调度" : name}
+          </button>
+        ))}
+      </div>
+      <button
+        className="danger"
+        disabled={busy}
+        onClick={() => {
+          if (
+            confirm(
+              "暂停调度并取消正在执行的任务？正在校验或保存的任务将继续，已取消的进度将丢失。",
+            )
+          )
+            run("scheduler", { mode: "paused", cancel_active: true });
+        }}
+      >
+        暂停并停止运行任务
+      </button>
+      <h2>
+        数据盘 ·{" "}
+        {status.disk.blocked ? "空间不足" : "可用 " + gib(status.disk.free)} /{" "}
+        {gib(status.disk.total)}
+      </h2>
+      <p>
+        保留 {gib(status.disk.reserve)}
+        ，低于阈值时停止接收和领取新任务。空间恢复后自动解除限制。
+      </p>
+      {usage && (
+        <p>
+          上传 {gib(usage.uploads)} · 任务目录 {gib(usage.tasks)} · 数据库{" "}
+          {gib(usage.database)} · 模型缓存 {gib(usage.cache)}
+        </p>
+      )}
+      <div className="buttons">
+        <button disabled={busy} onClick={() => run("storage")}>
+          统计目录占用
+        </button>
+        <button
+          disabled={busy}
+          onClick={() => {
+            if (
+              confirm(
+                "按当前保留期限立即清理已过期的上传、临时文件、字幕和任务历史？此操作不可撤销。",
+              )
+            )
+              run("storage/sweep", {});
+          }}
+        >
+          清理过期数据
+        </button>
+      </div>
+      {error && <p className="error">{error}</p>}
+    </section>
+  );
+}
 function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
   const [status, stats] = useState<Dict>(),
     [settings, configure] = useState<Dict>(),
@@ -1487,6 +1592,10 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
           提交任务
         </button>
         {taskActions(false)}
+        <button disabled={!status} onClick={() => show("调度管理")}>
+          <Icon name="settings" />
+          调度管理
+        </button>
         <i />
         <button
           onClick={() => {
@@ -1799,6 +1908,11 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
         </span>
         {status && (
           <>
+            {(status.scheduler !== "normal" || status.disk.blocked) && (
+              <button onClick={() => show("调度管理")}>
+                {status.disk.blocked ? "磁盘空间不足" : modes[status.scheduler]}
+              </button>
+            )}
             {[...status.devices, "translation"].map((k) => (
               <span key={k}>
                 {k === "translation" ? "翻译" : k.toUpperCase()}{" "}
@@ -1836,7 +1950,9 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
           }}
           busy={busy}
         >
-          {modal === "提交任务" || modal === "追加翻译" ? (
+          {modal === "调度管理" ? (
+            <Scheduler status={status!} reload={reload} />
+          ) : modal === "提交任务" || modal === "追加翻译" ? (
             <Submit
               tagIndex={tagIndex}
               source={source}

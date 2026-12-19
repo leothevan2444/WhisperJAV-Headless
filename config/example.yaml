@@ -5,9 +5,11 @@ storage:
   data_dir: /data
   models_dir: /models
   cache_dir: /cache
+  min_free_mb: 1024
   max_upload_mb: 2048
 execution:
   device: cpu
+  recovery_attempts: 0
   max_cpu_tasks: 1
   max_gpu_tasks: 1
   max_translation_tasks: 1

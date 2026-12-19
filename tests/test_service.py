@@ -1484,3 +1484,42 @@ def test_eta_history_and_api(client):
     assert wait(client, second)["progress"]["task_eta_seconds"] is None
     client.delete(url + "/" + first["id"])
     assert not list(db.performance_history())
+
+
+def test_modes_and_disk(client):
+    def mode(value):
+        assert client.post(API + "/admin/scheduler", json={"mode": value}).is_success
+
+    mode("paused")
+    task = submit(client)
+    time.sleep(0.35)
+    assert client.get(url + "/" + task["id"]).json()["status"] == "queued"
+    mode("maintenance")
+    assert upload(client, {}).status_code == 503
+    assert wait(client, task)["status"] == "succeeded"
+    assert client.get(API + "/admin/storage").json()["usage"]["uploads"] > 0
+    mode("normal")
+    client.app.state.runtime.cfg.storage.min_free_mb = 10**10
+    assert upload(client, {}).status_code == 507
+    assert client.get(API + "/status").json()["disk"]["blocked"]
+
+
+def test_recovery_limit(env):
+    c, e = env
+    c.execution.recovery_attempts = 1
+    rt = Runtime(c, e)
+    rt.set_mode("pause_translation")
+    q = Submit()
+    t = rt.db.create("a", q, e.prepare(q), "demo.wav", None, None)
+    rt.upload(t).parent.mkdir(parents=True)
+    rt.upload(t).write_bytes(wav())
+    for n in (1, 2):
+        rt.db.set(t, "running", "transcribing")
+        rt.db.close()
+        rt = Runtime(c, e)
+        rt.recover()
+        assert rt.mode == "pause_translation"
+        t = rt.db.get("a")
+        assert t["status"] == ("queued" if n == 1 else "failed")
+        assert t["attempt"] == 2
+    rt.db.close()
