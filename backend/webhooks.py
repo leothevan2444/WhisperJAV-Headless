@@ -146,61 +146,16 @@ def subscriptions(c, names):
     return selected
 
 
-def enqueue(c, t, previous, first):
-    if not t.get("subscriptions"):
-        return
-    events = []
-    if first:
-        events.append("task.started")
-    if previous == "running" and t["stage"] == "waiting_translation":
-        events.append("transcription.completed")
-    status = t["status"]
-    if status in ("succeeded", "failed", "canceled") and previous != status:
-        if status == "succeeded":
-            events.append(
-                "translation.completed"
-                if "translation" in t["progress"]
-                else "transcription.completed"
-            )
-        events.append("task." + status)
-    if not events:
-        return
+def enqueue(c, t, event, body, now):
     for name, version, allowed in c.exec_driver_sql(
         "SELECT name,version,events FROM hooks WHERE enabled=1"
     ):
-        if t["subscriptions"].get(name) != version:
+        if t["subscriptions"].get(name) != version or event not in json.loads(allowed):
             continue
-        for event in events:
-            if event not in json.loads(allowed):
-                continue
-            uid = uuid.uuid4().hex
-            now = time.time()
-            payload = dict(
-                event_id=uid,
-                event=event,
-                task_id=t["id"],
-                attempt=t["attempt"],
-                status=status,
-                stage=t["stage"],
-                task_type=t["task_type"],
-                client_id=t["request"].get("client_id"),
-                tags=t["tags"],
-                error=t.get("error"),
-                artifacts=t["artifacts"],
-            )
-            c.exec_driver_sql(
-                "INSERT INTO deliveries(id,task,name,version,event,payload,created,due) VALUES(?,?,?,?,?,?,?,?)",
-                (
-                    uid,
-                    t["id"],
-                    name,
-                    version,
-                    event,
-                    json.dumps(payload, ensure_ascii=False),
-                    now,
-                    now,
-                ),
-            )
+        c.exec_driver_sql(
+            "INSERT INTO deliveries(id,task,name,version,event,payload,created,due) VALUES(?,?,?,?,?,?,?,?)",
+            (uuid.uuid4().hex, t["id"], name, version, event, body, now, now),
+        )
 
 
 def send(url, secret, payload, uid):
@@ -242,7 +197,9 @@ async def deliver(db):
         return False
     uid, payload, tries, url, secret = rows[0]
     try:
-        code = await asyncio.to_thread(send, url, secret, payload, uid)
+        code = await asyncio.to_thread(
+            send, url, secret, payload, json.loads(payload)["event_id"]
+        )
     except (OSError, ValueError, http.client.HTTPException):
         code = 0
     delays = (10, 60, 300, 1800)

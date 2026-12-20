@@ -1,6 +1,7 @@
 import fcntl
 import json
 import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -8,9 +9,10 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, event
 
+from .events import identity, record, transitions
 from .progress import initial, snapshot
 from .schema import require
-from .webhooks import enqueue, subscriptions
+from .webhooks import subscriptions
 
 FINAL = {"failed", "succeeded", "canceled"}
 
@@ -26,6 +28,7 @@ def dump(x):
 class Store:
     def __init__(self, root):
         self.tag_revision = 0
+        self.publish = None
         root.mkdir(parents=True, exist_ok=True)
         self.lock = (root / "scheduler.lock").open("a")
         fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -44,6 +47,15 @@ class Store:
         with self.db.begin() as c:
             cfg.attributes["connection"] = c
             command.upgrade(cfg, "head")
+
+    @contextmanager
+    def transaction(self):
+        pending = []
+        with self.db.begin() as c:
+            yield c, pending
+        if self.publish:
+            for seq, data, fields in pending:
+                self.publish(seq, data, fields)
 
     def close(self):
         self.db.dispose()
@@ -74,7 +86,7 @@ class Store:
         )
 
     def edit_tags(self, id, body):
-        with self.db.begin() as c:
+        with self.transaction() as (c, pending):
             row = c.exec_driver_sql("SELECT body FROM tasks WHERE id=?", (id,)).first()
             require(row, "任务不存在", 404)
             t = self.task(row[0])
@@ -84,6 +96,13 @@ class Store:
                 409,
             )
             self.tag_revision += 1
+            record(
+                c,
+                pending,
+                t | {"tags": body.tags},
+                "task.updated",
+                previous_tags=t["tags"],
+            )
             t["tags"] = body.tags
             c.exec_driver_sql("UPDATE tasks SET body=? WHERE id=?", (dump(t), id))
         return t
@@ -103,12 +122,22 @@ class Store:
                 t.update(priority=100, front=-time.time_ns())
             else:
                 t.update(priority=-100, queued_at=now())
-        with self.db.begin() as c:
+        with self.transaction() as (c, pending):
             result = c.exec_driver_sql(
                 "UPDATE tasks SET priority=?, queued_at=?,body=? WHERE id=? AND status='queued'",
                 (t["priority"], t["queued_at"], dump(t), id),
             )
             require(result.rowcount, "任务已开始", 409)
+            record(
+                c,
+                pending,
+                t,
+                {"pause": "task.paused", "resume": "task.resumed"}.get(
+                    action, "task.updated"
+                ),
+                priority=t["priority"],
+                held=t.get("held", False),
+            )
         return t
 
     def related(self, id, table):
@@ -282,7 +311,7 @@ class Store:
             artifacts=[],
             warnings=[],
         )
-        with self.db.begin() as c:
+        with self.transaction() as (c, pending):
             c.exec_driver_sql(
                 "INSERT INTO tasks(id,status,priority,created_at,queued_at,body) VALUES(?,?,?,?,?,?)",
                 (id, "queued", q.priority, ts, ts, "{}"),
@@ -295,13 +324,14 @@ class Store:
             t["subscriptions"] = subscriptions(c, q.webhooks)
             self.write(
                 c,
+                pending,
                 t,
                 "queued",
                 "waiting_translation" if task_type == "translate" else "queued",
             )
         return t
 
-    def write(self, c, t, status, stage, **kw):
+    def write(self, c, pending, t, status, stage, **kw):
         ts = now()
         previous = t.get("status")
         if (
@@ -341,9 +371,11 @@ class Store:
             p["percent"] = p.get(
                 "translation" if stage == "translating" else "transcription", {}
             ).get("percent")
+        old_stage = t.get("stage")
         t.update(kw, status=status, stage=stage)
         snapshot(t)
-        enqueue(c, t, previous, first)
+        for name in transitions(t, previous, old_stage, first):
+            record(c, pending, t, name)
         c.exec_driver_sql(
             "UPDATE tasks SET status=?,queued_at=?,ended_at=?,body=? WHERE id=?",
             (status, t["queued_at"], t["ended_at"], dump(t), t["id"]),
@@ -391,8 +423,8 @@ class Store:
             )
 
     def set(self, t, status, stage, **kw):
-        with self.db.begin() as c:
-            self.write(c, t, status, stage, **kw)
+        with self.transaction() as (c, pending):
+            self.write(c, pending, t, status, stage, **kw)
 
     def save_progress(self, t):
         # Keep frequent samples out of event history and artifact rewrites.
@@ -401,22 +433,37 @@ class Store:
             "translation" if t["stage"] == "translating" else "transcription"
         ]["percent"]
         with self.db.begin() as c:
-            c.exec_driver_sql(
+            saved = c.exec_driver_sql(
                 "UPDATE tasks SET body=? WHERE id=? AND status='running'",
                 (dump(snapshot(t)), t["id"]),
             )
 
+        if saved.rowcount and self.publish:
+            fields = identity(t)
+            self.publish(
+                None,
+                dict(
+                    event="task.progress",
+                    **fields,
+                    progress=json.loads(dump(t["progress"])),
+                ),
+                fields,
+            )
+
     def claim(self, t, status, stage):
-        with self.db.begin() as c:
+        with self.transaction() as (c, pending):
             got = c.exec_driver_sql(
                 "UPDATE tasks SET status=? WHERE id=? AND status=? AND body=?",
                 (status, t["id"], t["status"], dump(t)),
             ).rowcount
             if got:
-                self.write(c, t, status, stage)
+                self.write(c, pending, t, status, stage)
             return bool(got)
 
     def delete(self, id):
         self.tag_revision += 1
-        with self.db.begin() as c:
-            c.exec_driver_sql("DELETE FROM tasks WHERE id=?", (id,))
+        with self.transaction() as (c, pending):
+            row = c.exec_driver_sql("SELECT body FROM tasks WHERE id=?", (id,)).first()
+            if row:
+                record(c, pending, self.task(row[0]), "task.deleted")
+                c.exec_driver_sql("DELETE FROM tasks WHERE id=?", (id,))

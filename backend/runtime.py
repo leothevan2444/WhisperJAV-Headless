@@ -259,6 +259,11 @@ class Runtime:
         self.db.delete(t["id"])
 
     def sweep(self):
+        with self.db.db.begin() as c:
+            c.exec_driver_sql(
+                "DELETE FROM event_log WHERE created<?",
+                (time.time() - 86400 * self.cfg.execution.sse_retention_days,),
+            )
         r = self.cfg.retention
         for row in self.db.rows("SELECT body FROM tasks WHERE ended_at IS NOT NULL"):
             t = json.loads(row[0])

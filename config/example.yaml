@@ -8,6 +8,9 @@ storage:
   min_free_mb: 1024
   max_upload_mb: 2048
 execution:
+  sse_enabled: true
+  sse_max_connections: 100
+  sse_retention_days: 7
   sample_seconds: 2
   idle_sample_seconds: 15
   raw_hours: 24

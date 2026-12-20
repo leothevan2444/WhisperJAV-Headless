@@ -37,6 +37,9 @@ class Storage(Strict):
 
 
 class Execution(Strict):
+    sse_enabled: bool = True
+    sse_max_connections: int = Field(100, ge=1, le=1000)
+    sse_retention_days: int = Field(7, ge=1, le=90)
     sample_seconds: int = Field(2, ge=1, le=60)
     idle_sample_seconds: int = Field(15, ge=1, le=300)
     raw_hours: int = Field(24, ge=1, le=168)

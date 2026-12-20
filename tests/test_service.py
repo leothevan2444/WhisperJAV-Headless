@@ -1618,6 +1618,22 @@ def test_webhook_delivery(client):
         ).hex()
         assert headers["X-Webhook-Signature"] == "sha256=" + sig
         data = json.loads(body)
+        assert headers["X-Webhook-ID"] == data["event_id"]
+        records = client.app.state.runtime.db.rows(
+            "SELECT body FROM event_log WHERE task=? ORDER BY seq", (task["id"])
+        )
+        events = [json.loads(row[0]) for row in records]
+        assert events[0]["event"] == "task.created"
+        assert events[-1] == data
+        assert all(e["event"] != "task.progress" for e in events)
+        assert client.delete(url + "/" + task["id"]).is_success
+        deleted = client.app.state.runtime.db.rows(
+            "SELECT body FROM event_log WHERE task=?", task["id"]
+        )
+        assert (
+            len(deleted) == 1 and json.loads(deleted[0][0])["event"] == "task.deleted"
+        )
+        assert "demo" not in deleted[0][0] and "标签" not in deleted[0][0]
         assert data["event"] == "task.succeeded" and data["tags"] == ["标签"]
         assert data["artifacts"] and "request" not in data and "input_name" not in data
     finally:
