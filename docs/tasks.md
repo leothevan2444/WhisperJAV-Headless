@@ -6,7 +6,7 @@
 | /api/v1/translate | 单个字幕文件 | translate |
 | /api/v1/tasks/{id}/translate | 已结束转写任务的原文字幕 | translate |
 
-三个入口均返回 HTTP 202 和新任务对象。服务按入口指定 task_type，请求中不能填写。/api/v1/tasks 仅供 GET 查询列表。识别、可选的翻译、字幕生成在后台执行。调用方应保存返回的 `id`，轮询任务并按产物 ID 下载。
+三个入口均返回 HTTP 202 和新任务对象。服务按入口指定 task_type，请求中不能填写。/api/v1/tasks 仅供 GET 查询列表。识别、可选的翻译、字幕生成在后台执行。调用方应保存返回的 `id`，订阅 SSE 或轮询任务，并按产物 ID 下载。
 
 ## 1. 准备地址与访问凭据
 
@@ -203,7 +203,7 @@ curl -fsS "${auth[@]}" -X PUT -H 'Content-Type: application/json' \
 
 ### 分阶段进度
 
-GET /tasks 和 GET /tasks/{id} 的 progress 自 v0.6.0 起按阶段返回。建议每 3 秒轮询一次。下例为转写已结束、字幕翻译进行中的任务。
+GET /tasks 和 GET /tasks/{id} 的 progress 自 v0.6.0 起按阶段返回。优先使用 SSE，无法建立订阅时可每 3 秒轮询一次。下例为转写已结束、字幕翻译进行中的任务。
 
 ```json
 {
@@ -227,7 +227,7 @@ GET /tasks 和 GET /tasks/{id} 的 progress 自 v0.6.0 起按阶段返回。建�
 - `task_eta_seconds` 是当前任务剩余处理秒数，包含可估算的收尾和后续翻译，不含排队。`estimated_completion_at` 是据此推算的 UTC 时间（ISO 8601）。仅在运行中提供。排队、结束、估算过期或样本不足时两者为 `null`。含翻译的任务缺少字幕密度或翻译速度样本时，可能只有阶段估算。开始翻译后以实际字幕条数重新估算。
 - 启动时参考最近 64 条成功任务中有进度记录的样本，按转写流水线、设备、模型、线程和语言等匹配，翻译按供应商、模型及语言方向匹配。优先选并发峰值相同的样本，取中位数。仅统计成功尝试的运行时间，任务清理后不再用于新预测。媒体时长来自上传时的音轨检查（`effective.media_seconds`），未知时为 `null`。取得场景总时长后，还可使用旧任务的场景时长与字幕密度校准。预测不额外发送文件或字幕。
 - 列表和详情查询会扣除距上次采样的时间。长场景、供应商重试和并发变化会影响准确度，调用方应以任务状态判断是否完成。
-- 普通进度采样最多每秒写入一次，阶段切换立即记录。/events 记录阶段变化，完整进度请读取任务列表或详情。升级前的历史任务可能缺少分阶段字段。
+- 普通进度采样最多每秒写入一次，阶段切换立即记录。/tasks/{id}/events 记录阶段变化，完整进度请读取任务列表或详情。升级前的历史任务可能缺少分阶段字段。
 
 ### 任务查询和重发
 
@@ -262,6 +262,56 @@ done
 - POST /tasks/{id}/resubmit 从已结束任务复用保留的上传文件，支持 Idempotency-Key。无请求体时沿用原请求，传 JSON 时按原任务种类接受完整的转写或字幕翻译参数，省略的参数按当前服务配置解析。标签默认继承，传空数组清除。返回 202 和新任务，source_task_id 指向来源。上传目录须支持硬链接，原任务删除后新输入仍有效。统计目录占用时共享文件可能重复计数。
 - GET /tasks 的 task_id、client_id 是精确筛选条件，可与其他筛选叠加。
 - Web 界面支持一次选择同类文件或拖入任务列表，按顺序逐个上传。批量上传期间显示单文件进度，部分失败时仅重试失败项。表头边界支持拖动调整和双击适配当前页内容，右键表头选择显示列。多选后可批量增删标签。选中项的媒体时长仅合计已知部分。
+
+### SSE 任务事件订阅（v0.13.0）
+
+`GET /api/v1/events` 建立长连接，响应为 UTF-8 的 `text/event-stream`。沿用第 1 节的 API 和 auth 变量。可在提交任务前先打开一个终端观察全部任务，用 Ctrl+C 退出。
+
+```bash
+curl -fsSN "${auth[@]}" "$API/events"
+```
+
+已知任务 ID 时，下面的命令只接收该任务后续的进度和三种结束事件。任务可能在连接之前就已结束，收到 stream.ready 后请同时读取 `GET /tasks/{id}` 确认当前状态。
+
+```bash
+curl -fsSN "${auth[@]}" -G "$API/events" \
+  --data-urlencode "task_id=$id" \
+  --data-urlencode event=task.progress --data-urlencode event=task.succeeded \
+  --data-urlencode event=task.failed --data-urlencode event=task.canceled
+```
+
+可组合 task_id、client_id、task_type（transcribe 或 translate）、tag 四个精确匹配条件。tag 留空表示无标签，标签变更同时匹配修改前后的标签。指定任务条件后不会收到服务级事件。重复 event 参数取并集，省略时订阅除 resources.sample 以外的所有类型。控制事件始终发送。筛选条件仅用于减少流量，不能隔离用户权限。
+
+| 事件名 | 用途 | 断线补发 |
+|---|---|---|
+| task.created、task.started、task.stage_changed | 创建、每次尝试首次执行、后续阶段变化 | 支持 |
+| task.updated、task.paused、task.resumed、task.retried | 标签、排队、其他状态变更、挂起、恢复和重试 | 支持 |
+| transcription.completed、translation.completed | 完成对应阶段，组合任务可能仍有后续工作 | 支持 |
+| task.succeeded、task.failed、task.canceled、task.deleted | 本次执行结束、任务删除 | 支持 |
+| task.progress | 当前阶段的进度和 ETA，字段同任务 progress | 仅实时 |
+| scheduler.changed、settings.changed、service.status | 调度模式、设置修订号、服务状态变化（不含资源样本，disk 仅含 blocked） | 仅实时 |
+| resources.sample | 显式订阅后接收最新资源 sample | 仅实时 |
+| stream.ready、stream.reset | 完成回放并进入实时订阅、需要重取快照 | 控制事件 |
+
+每帧以空行结束。event 是事件名，data 为一行 JSON。以下为简化示例。
+
+```text
+id: 42
+event: task.succeeded
+data: {"event":"task.succeeded","event_id":"27f0a1","task_id":"d1","attempt":1,"status":"succeeded","stage":"completed"}
+
+```
+
+持久化事件携带 event_id、occurred_at（UTC）、task_id，通常还有 task_type、client_id、attempt、status、stage、tags、error 和 artifacts。删除任务会清除该任务的旧事件，删除通知只保留事件标识、类型、时间和任务 ID。事件不携带输入文件名、字幕正文、供应商配置或密钥。标签和 client_id 对所有有任务读取权限的订阅者可见。Webhook 与 SSE 中同一次业务事件共用 event_id，可用于去重。Webhook 管理页的投递记录 ID 只标识单个目标的一次投递记录。
+
+#### 续订与状态同步
+
+1. 首次连接省略游标，直接从当前位置开始。先建立订阅，收到 stream.ready 后请求列表或详情，缓存请求期间的事件并在快照返回后处理。浏览器同源 EventSource 自动携带会话 Cookie，使用 addEventListener 监听各个命名事件。外部程序使用 Authorization Bearer 头，禁止在 URL 中传密钥。
+2. 保存已成功处理的 SSE `id`，它是全局递增的十进制游标，与 JSON 的 event_id 用途不同。重连时用同一组筛选条件发送 `Last-Event-ID` 请求头或 `?after=42`，请求头优先。浏览器原生重连自动携带游标。服务按顺序补发游标之后的匹配事件，再发送带当前游标的 stream.ready。实时样本没有独立 id，允许合并或跳过，恢复时通过 REST 获取最新值。
+3. 游标超前、相距超过 1000 条全局记录、历史因过期或删除而不完整，或删除标记缺少筛选信息时，服务发送 stream.reset，附带 reason 和新 cursor。丢弃旧缓存，等待紧随其后的 stream.ready，重新获取快照后再保存新游标。更换过滤条件时也应重新建立快照。升级前的任务不会补建事件。
+4. 推荐客户端按 3 秒间隔退避重连。约 15 秒无数据会收到注释心跳。401 时更新凭据，422 时检查事件名和游标，429 时等待连接名额，503 时可退回轮询。退出、会话过期、密钥轮换及开启鉴权后，已失效凭据对应的连接会关闭。单连接最多排队 128 条，持续消费过慢会断开。需要可靠离线通知时请同时考虑 Webhook。
+
+在「服务设置 → 服务配置 → 调度与存储 → 事件订阅」修改 execution.sse_enabled（默认开启）、sse_max_connections（默认 100，范围 1–1000）和 sse_retention_days（默认 7 天，范围 1–90）。降低上限仅限制新连接。关闭订阅后保留事件记录和原有 REST 查询。反向代理应关闭该路由的响应缓冲和缓存，读取超时应大于心跳间隔。多标签页场景建议使用 HTTP/2 反向代理，减少浏览器同源连接数限制的影响。
 
 ### Webhook 通知（v0.10.0）
 

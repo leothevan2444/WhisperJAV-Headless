@@ -2075,3 +2075,34 @@ def test_sse_fanout(live_api):
             break
         time.sleep(0.02)
     assert not server.config.app.state.hub.clients
+
+
+def test_sse_progress_and_recovery(live_api):
+    h, _, _ = live_api
+    with h.stream(
+        "GET",
+        stream_path + "?client_id=scenes&event=task.progress&event=task.succeeded",
+    ) as response:
+        source = frames(response)
+        cursor, ready = next(source)
+        assert ready["event"] == "stream.ready"
+        task = submit(h, dict(client_id="scenes"))
+        seq, progress = next(source)
+        assert seq is None and progress["event"] == "task.progress"
+        assert progress["progress"]["percent"] == 50
+        assert progress["task_id"] == task["id"]
+        final, complete = next(source)
+        assert complete["event"] == "task.succeeded"
+    with h.stream(
+        "GET", stream_path + "?task_id=" + task["id"] + "&after=" + cursor
+    ) as response:
+        source = frames(response)
+        records = []
+        for seq, data in source:
+            if data["event"] == "stream.ready":
+                assert seq == final
+                break
+            records.append((seq, data))
+        assert records[-1] == (final, complete)
+        assert all(item["event"] != "task.progress" for _, item in records)
+        assert [int(i) for i, _ in records] == list(range(1, int(final) + 1))

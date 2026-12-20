@@ -48,7 +48,7 @@ def identity(t):
         task_id=t["id"],
         task_type=t["task_type"],
         client_id=t["request"].get("client_id"),
-        tags=t["tags"],
+        tags=t.get("tags", []),
         attempt=t["attempt"],
         status=t["status"],
         stage=t["stage"],
