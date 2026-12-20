@@ -275,7 +275,11 @@ async def read(request: Request):
 
 @router.put("/settings", summary="保存并应用服务配置，需提供当前 revision")
 async def save(request: Request, body: ServiceForm):
-    return request.app.state.settings.save(body)
+    saved = request.app.state.settings.save(body)
+    request.app.state.hub.publish(
+        None, dict(event="settings.changed", revision=saved["revision"])
+    )
+    return saved
 
 
 class ProviderTest(Strict):
@@ -335,6 +339,9 @@ async def scheduler(request: Request, body: Scheduler):
         not body.cancel_active or body.mode == "paused", "停止运行任务前必须暂停调度"
     )
     rt.set_mode(body.mode)
+    request.app.state.hub.publish(
+        None, dict(event="scheduler.changed", scheduler=rt.mode)
+    )
     stopped = []
     if body.cancel_active:
         for task, (_, _, t) in list(rt.active.items()):

@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from starlette.datastructures import UploadFile
 
-from . import admin, auth, webhooks
+from . import admin, auth, stream, webhooks
 from .files import AUDIO, VIDEO, inspect, normalize_subtitle
 from .metrics import summarize
 from .progress import snapshot
@@ -111,16 +111,23 @@ def create_app(cfg=None, engine=None):
         nonlocal rt
         rt = Runtime(c, engine)
         app.state.settings = admin.ServiceSettings(rt)
+        hub = app.state.hub = stream.Hub()
+        rt.db.publish = hub.publish
         rt.recover()
         app.state.runtime = rt
         app.state.access = auth.Access(rt.db, rt.root / "database" / "access.secret")
         loop = asyncio.create_task(rt.loop())
         measurements = asyncio.create_task(rt.measure_legacy())
         sampling = asyncio.create_task(rt.monitor.loop())
+        watch = asyncio.create_task(hub.monitor(status))
         notify = asyncio.create_task(webhooks.loop(rt.db))
         try:
             yield
         finally:
+            hub.close()
+            watch.cancel()
+            with suppress(asyncio.CancelledError):
+                await watch
             sampling.cancel()
             with suppress(asyncio.CancelledError):
                 await sampling
@@ -147,6 +154,7 @@ def create_app(cfg=None, engine=None):
     app.include_router(auth.router)
     app.include_router(admin.router)
     app.include_router(webhooks.router)
+    app.include_router(stream.router)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
@@ -664,10 +672,13 @@ if __name__ == "__main__":
     import uvicorn
 
     config = settings()
-    uvicorn.run(
-        create_app(config),
-        host=config.server.host,
-        port=config.server.port,
-        log_level=config.logging["level"].lower(),
-        access_log=False,
-    )
+    stream.Server(
+        uvicorn.Config(
+            create_app(config),
+            host=config.server.host,
+            port=config.server.port,
+            log_level=config.logging["level"].lower(),
+            access_log=False,
+            timeout_graceful_shutdown=10,
+        )
+    ).run()

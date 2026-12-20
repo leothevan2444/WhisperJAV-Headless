@@ -144,6 +144,8 @@ class Monitor:
                     self.reader.sample, list(workers)
                 )
                 self.latest = point
+                if self.db.publish:
+                    self.db.publish(None, dict(event="resources.sample", sample=point))
                 self.pending.append(point)
                 for pid, (worker, stage) in workers.items():
                     if self.workers.get(pid) is worker:

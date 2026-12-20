@@ -1892,3 +1892,186 @@ def test_optional_nvidia_metrics(monkeypatch):
         subprocess, "check_output", lambda *args, **kwargs: "N/A, 200, 512\n"
     )
     assert gpu("mock") == {}
+
+
+@pytest.fixture
+def live_api(env):
+    import socket
+    import threading
+
+    import httpx
+    import uvicorn
+
+    from backend.stream import Server
+
+    cfg, engine = env
+    app = create_app(cfg, engine)
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    address = "http://127.0.0.1:" + str(sock.getsockname()[1])
+    server = Server(
+        uvicorn.Config(app, log_level="warning", timeout_graceful_shutdown=4)
+    )
+    thread = threading.Thread(
+        target=server.run, kwargs={"sockets": [sock]}, daemon=True
+    )
+    thread.start()
+    try:
+        for _ in range(200):
+            if server.started:
+                break
+            time.sleep(0.02)
+        assert server.started
+        with httpx.Client(base_url=address, timeout=5, trust_env=False) as h:
+            yield h, server, thread
+    finally:
+        server.should_exit = True
+        thread.join(7)
+        assert not thread.is_alive()
+
+
+stream_path = API + "/events"
+
+
+def frames(response):
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.headers["x-accel-buffering"] == "no"
+    fields = {}
+    for line in response.iter_lines():
+        if not line:
+            if fields:
+                data = json.loads(fields["data"])
+                assert data["event"] == fields["event"]
+                yield fields.get("id"), data
+                fields = {}
+        elif not line.startswith(":"):
+            k, v = line.split(": ", 1)
+            fields[k] = v
+
+
+def test_sse_replay_and_live(live_api):
+    h, server, thread = live_api
+    assert h.get(stream_path + "?event=bad").status_code == 422
+    assert h.get(stream_path, headers={"Last-Event-ID": "x"}).status_code == 422
+    assert h.post(API + "/admin/scheduler", json={"mode": "paused"}).is_success
+    path = stream_path + "?client_id=one&tag=x&task_type=transcribe"
+    with h.stream("GET", path) as response:
+        source = frames(response)
+        assert next(source)[0] == "0"
+        submit(h, {"client_id": "two", "tags": ["x"]})
+        task = submit(h, {"client_id": "one", "tags": ["x"]})
+        cursor, created = next(source)
+        assert created["task_id"] == task["id"] and created["event"] == "task.created"
+        assert "file.wav" not in str(created)
+    link = url + "/" + task["id"]
+    for action in ["pause", "resume"]:
+        assert h.patch(link + "/queue", json={"action": action}).is_success
+    assert h.put(link + "/tags", json={"tags": []}).is_success
+    with h.stream(
+        "GET",
+        path + "&after=0&event=task.updated&event=task.resumed",
+        headers={"Last-Event-ID": cursor},
+    ) as response:
+        source = frames(response)
+        assert next(source)[1]["event"] == "task.resumed"
+        assert next(source)[1]["previous_tags"] == ["x"]
+        high, ready = next(source)
+        assert ready["event"] == "stream.ready"
+    assert h.post(link + "/cancel").is_success
+    assert h.delete(link).is_success
+    for cursor, reason in [(high, "history_unavailable"), ("99999", "invalid_cursor")]:
+        with h.stream("GET", stream_path + "?after=" + cursor) as response:
+            source = frames(response)
+            assert next(source)[1]["reason"] == reason
+            assert next(source)[1]["event"] == "stream.ready"
+    with h.stream("GET", stream_path + "?event=task.created") as response:
+        source = frames(response)
+        next(source)
+        server.should_exit = True
+        thread.join(2)
+        assert not thread.is_alive()
+        assert list(source) == []
+
+
+def test_sse_access(live_api):
+    h, server, _ = live_api
+    settings_url = API + "/admin/settings"
+    settings = h.get(settings_url).json()
+    settings["execution"]["sse_max_connections"] = 1
+    assert h.put(settings_url, json=settings).is_success
+    pw = {"password": "admin-password"}
+    with h.stream("GET", stream_path + "?event=task.created") as response:
+        source = frames(response)
+        next(source)
+        with h.stream("GET", stream_path) as extra:
+            assert extra.status_code == 429
+        assert h.post(auth + "enable", json=pw).is_success
+        assert list(source) == []
+    token = h.post(auth + "reveal").json()["api_key"]
+    with h.stream(
+        "GET",
+        stream_path + "?event=task.created",
+        headers={"Authorization": "Bearer " + token},
+    ) as response:
+        source = frames(response)
+        next(source)
+        assert h.post(auth + "rotate", json=pw).is_success
+        assert list(source) == []
+    with h.stream("GET", stream_path + "?event=task.created") as response:
+        source = frames(response)
+        next(source)
+        h.post(auth + "logout")
+        assert list(source) == []
+    assert h.get(stream_path + "?api_key=invalid").status_code == 401
+    h.post(auth + "login", json=pw)
+    settings = h.get(settings_url).json()
+    settings["execution"]["sse_enabled"] = False
+    assert h.put(settings_url, json=settings).is_success
+    assert h.get(stream_path).status_code == 503
+    assert not server.config.app.state.hub.clients
+
+
+def test_sse_backpressure():
+    from backend.stream import Listener
+
+    client = Listener({"task.progress", "task.created"}, {}, None)
+    for i in range(300):
+        client.offer(None, dict(event="task.progress", task_id="x"), {}, i)
+    assert list(client.pending.values()) == [299]
+    for i in range(129):
+        client.offer(i, dict(event="task.created", task_id="x"), {}, i)
+    assert client.closed and not client.pending
+    assert client.replay(None, 0, 1001) == ([], "replay_limit")
+
+
+def test_sse_fanout(live_api):
+    from contextlib import ExitStack
+
+    h, server, _ = live_api
+    with ExitStack() as stack:
+        streams = []
+        for _ in range(100):
+            source = frames(
+                stack.enter_context(
+                    h.stream("GET", stream_path + "?event=task.created")
+                )
+            )
+            assert next(source)[1]["event"] == "stream.ready"
+            streams.append(source)
+        # Use a separate connection pool beyond httpx's default 100 sockets.
+        import httpx
+
+        with httpx.Client(base_url=h.base_url, trust_env=False) as writer:
+            with writer.stream("GET", stream_path) as excess:
+                assert excess.status_code == 429
+            task = submit(writer)
+            copies = [next(source) for source in streams]
+            assert copies[0][1]["task_id"] == task["id"]
+            assert all(copy == copies[0] for copy in copies)
+            assert wait(writer, task)["status"] == "succeeded"
+    for _ in range(100):
+        if not server.config.app.state.hub.clients:
+            break
+        time.sleep(0.02)
+    assert not server.config.app.state.hub.clients
