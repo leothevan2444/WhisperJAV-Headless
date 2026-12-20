@@ -60,6 +60,31 @@ with tempfile.TemporaryDirectory() as tmp:
             expect(upstream).to_have_attribute("target", "_blank")
             expect(page.locator("footer")).to_contain_text("未启用鉴权")
             expect(page.locator(".readiness")).to_have_text("服务已就绪")
+            footer = page.locator("footer")
+            expect(footer).to_contain_text("SSE 已连接")
+            # Simulate another client creating and deleting a task without refreshing this panel.
+            api = page.url + "api/v1/"
+            submitted = page.request.post(
+                api + "transcribe",
+                multipart={
+                    "file": {
+                        "name": "external.wav",
+                        "mimeType": "audio/wav",
+                        "buffer": wav(),
+                    }
+                },
+            )
+            assert submitted.status == 202
+            expect(page.locator("tbody tr")).to_contain_text(
+                "external.wav", timeout=2500
+            )
+            page.locator(".badge.succeeded").wait_for()
+            assert page.request.delete(api + "tasks/" + submitted.json()["id"]).ok
+            expect(page.locator("tbody tr")).to_have_count(0, timeout=2500)
+            requests = []
+            page.on("request", lambda request: requests.append(request.url))
+            page.wait_for_timeout(6500)
+            assert not [u for u in requests if u.startswith(api + "tasks?")]
             marker = root / "models" / "ja" / "model.bin"
             marker.unlink()
             expect(page.locator(".readiness")).to_have_text("服务未就绪", timeout=8000)
@@ -116,6 +141,13 @@ with tempfile.TemporaryDirectory() as tmp:
             assert reveal() == old
             click("服务配置")
             save = page.get_by_role("button", name="保存配置", exact=True)
+            expect(page.get_by_label("最大连接数")).to_have_value("100")
+            page.get_by_label("实时订阅").select_option("关闭")
+            save.click()
+            expect(footer).to_contain_text("轮询更新")
+            page.get_by_label("实时订阅").select_option("开启")
+            save.click()
+            expect(footer).to_contain_text("SSE 已连接")
             artifacts = page.get_by_label("字幕产物（天）")
             artifacts.fill("91")
             expect(save).to_be_disabled()

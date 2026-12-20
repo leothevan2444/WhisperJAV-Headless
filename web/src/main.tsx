@@ -4,6 +4,7 @@ import {
   useColumnOrder,
   type MenuPosition,
 } from "./table";
+import { advance, withProgress, useTaskEvents } from "./events";
 import { TagInput, parseTags, type TagIndex } from "./tags";
 import { languageNames, TranslationTuning } from "./translation";
 import { Icon } from "./icon";
@@ -1382,6 +1383,51 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
     ids.includes(row.id),
   );
   const task = detail?.id === id ? detail : undefined;
+  const [listTick, refreshList] = useState(0);
+  const connected = useTaskEvents(
+    settings?.execution.sse_enabled === true,
+    (changed) => {
+      if (!changed.size || changed.has(id)) reload();
+      else refreshList((v) => v + 1);
+    },
+    (data) => {
+      if (data.event === "task.progress") {
+        rows((prev) => ({
+          ...prev,
+          items: prev.items.map((t: Dict) => withProgress(t, data)),
+        }));
+        setDetail((prev) => withProgress(prev, data));
+      } else if (data.event === "resources.sample") {
+        stats((prev) => prev && { ...prev, resources: data.sample });
+      } else if (data.event === "service.status") {
+        const s = data.status;
+        if (
+          !status ||
+          s.ready !== status.ready ||
+          s.hooks_revision !== status.hooks_revision ||
+          s.settings_revision !== status.settings_revision ||
+          s.tag_revision !== status.tag_revision ||
+          s.disk.blocked !== status.disk.blocked
+        )
+          refreshList((v) => v + 1);
+        stats(
+          (prev) =>
+            prev && { ...prev, ...s, disk: { ...prev.disk, ...s.disk } },
+        );
+      }
+    },
+  );
+  const running = Boolean(
+    status?.counts.running || status?.waiting.translation,
+  );
+  useEffect(() => {
+    if (!visible || !running) return;
+    const timer = window.setInterval(() => {
+      rows((prev) => ({ ...prev, items: prev.items.map(advance) }));
+      setDetail(advance);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [visible, running]);
 
   useEffect(() => {
     if (term === search) return;
@@ -1442,7 +1488,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
           metadata.current.revision = key;
           metadata.current.at = Date.now();
         }
-        delay = s.drained ? 6000 : 3000;
+        delay = connected ? 60000 : s.drained ? 6000 : 3000;
         fail("");
         if (page && page * size >= l.total)
           offset(Math.max(0, Math.ceil(l.total / size) - 1));
@@ -1459,7 +1505,19 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
       live = false;
       clearTimeout(timer);
     };
-  }, [kind, tag, filter, search, page, sort, desc, tick, id, visible]);
+  }, [
+    kind,
+    tag,
+    filter,
+    search,
+    page,
+    sort,
+    desc,
+    tick,
+    listTick,
+    visible,
+    connected,
+  ]);
   useEffect(() => {
     if (!id) {
       setDetail(undefined);
@@ -1473,7 +1531,12 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
         const t = await api("tasks/" + id);
         if (live) {
           setDetail(t);
-          delay = terminal(t) ? 12000 : 3000;
+          delay =
+            connected && (terminal(t) || tab !== "资源占用")
+              ? 60000
+              : terminal(t)
+                ? 12000
+                : 3000;
         }
       } catch (ex) {
         if (live) {
@@ -1488,7 +1551,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
       live = false;
       clearTimeout(timer);
     };
-  }, [id, tick, visible]);
+  }, [id, tick, visible, connected, tab]);
   function show(name: string) {
     if (!name && modal === "服务设置") {
       metadata.current.at = 0;
@@ -2289,6 +2352,9 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
               open={() => show("资源监控")}
             />
             <span className="wide">
+              {connected ? "SSE 已连接" : "轮询更新"}
+            </span>
+            <span className="wide">
               每任务 {settings?.execution.cpu_threads_per_task} 线程
             </span>
             <span className="spacer" />
@@ -2319,7 +2385,11 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
           busy={busy}
         >
           {modal === "资源监控" ? (
-            <Resources api={api} />
+            <Resources
+              api={api}
+              connected={connected}
+              sample={status?.resources}
+            />
           ) : modal === "性能统计" ? (
             <Statistics api={api} duration={duration} label={text} />
           ) : modal === "显示列" ? (

@@ -114,6 +114,8 @@ export function ServiceEditor({
           max={
             (
               {
+                sse_max_connections: 1000,
+                sse_retention_days: 90,
                 recovery_attempts: 10,
                 sample_seconds: 60,
                 idle_sample_seconds: 300,
@@ -177,7 +179,8 @@ export function ServiceEditor({
       if (!p.api_key) delete p.api_key;
     }
     if (
-      Object.keys(r).some((k) => r[k] < settings.retention[k]) &&
+      (Object.keys(r).some((k) => r[k] < settings.retention[k]) ||
+        x.sse_retention_days < settings.execution.sse_retention_days) &&
       !confirm("缩短保留期限可能在下次清理时永久删除已有文件或记录。确认保存？")
     )
       return;
@@ -235,6 +238,24 @@ export function ServiceEditor({
             <p>
               降低并发不会中断正在运行的任务。线程数仅对新任务生效。中断恢复 0
               表示关闭，最多 10 次，重新翻译可能重复计费。
+            </p>
+            <h2>事件订阅（SSE）</h2>
+            <div className="grid">
+              <Choice
+                label="实时订阅"
+                value={x.sse_enabled ? "开启" : "关闭"}
+                items={["开启", "关闭"]}
+                set={(v) =>
+                  edit((s) => (s.execution.sse_enabled = v === "开启"))
+                }
+              />
+              {numbers("execution", {
+                sse_max_connections: "最大连接数",
+                sse_retention_days: "事件保留（天）",
+              })}
+            </div>
+            <p>
+              每个管理面板使用一条连接。关闭后面板改为轮询，任务事件仍按期限保留。
             </p>
             <h2>资源监控</h2>
             <div className="grid">

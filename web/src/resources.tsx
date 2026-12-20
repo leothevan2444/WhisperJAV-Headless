@@ -222,7 +222,15 @@ function Chart({
     </div>
   );
 }
-export function Resources({ api }: { api: (path: string) => Promise<Dict> }) {
+export function Resources({
+  api,
+  connected,
+  sample,
+}: {
+  api: (path: string) => Promise<Dict>;
+  connected: boolean;
+  sample?: Dict;
+}) {
   const [minutes, range] = useState(60),
     [data, update] = useState<Dict>(),
     [error, fail] = useState("");
@@ -256,7 +264,13 @@ export function Resources({ api }: { api: (path: string) => Promise<Dict> }) {
       if (live)
         timer = window.setTimeout(
           load,
-          document.hidden ? 45000 : minutes === 60 ? 5000 : 30000,
+          document.hidden
+            ? 45000
+            : connected
+              ? 60000
+              : minutes === 60
+                ? 5000
+                : 30000,
         );
     }
     load();
@@ -264,7 +278,22 @@ export function Resources({ api }: { api: (path: string) => Promise<Dict> }) {
       live = false;
       clearTimeout(timer);
     };
-  }, [minutes]);
+  }, [minutes, connected]);
+  useEffect(() => {
+    if (!connected || !sample) return;
+    update((prev) => {
+      if (!prev || prev.latest?.at >= sample.at) return prev;
+      const points = prev.resolution
+        ? prev.points
+        : [
+            ...prev.points.filter(
+              (p: Dict) => p.at >= sample.at - minutes * 60 && p.at < sample.at,
+            ),
+            sample,
+          ];
+      return { ...prev, points, latest: sample, until: sample.at };
+    });
+  }, [connected, sample, minutes]);
   const p = data?.latest;
   const end = data?.until ?? Date.now() / 1000;
   const chart = {
