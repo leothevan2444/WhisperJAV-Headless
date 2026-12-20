@@ -147,7 +147,19 @@ class Reporter:
         p[key]["percent"] = min(99.9, int(1000 * done / total) / 10)
         live = self.pace.remaining(seconds, done, total)
         if live is not None:
+            raw = live
+            live = max(1, round(raw * self.forecast.correction))
             predict(t, self.forecast.total(live))
+            if 0.25 <= done / total <= 0.8:
+                p[key].setdefault(
+                    "timing_sample",
+                    dict(
+                        at=time.time(),
+                        raw=raw,
+                        estimate=live,
+                        task_estimate=p["task_eta_seconds"],
+                    ),
+                )
             p["eta_seconds"] = live
         elif done >= total:
             predict(t, None)

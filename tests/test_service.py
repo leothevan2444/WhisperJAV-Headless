@@ -1645,3 +1645,109 @@ def test_webhook_no_redirect_on_edit(client):
     rt.set_mode("normal")
     wait(client, task)
     assert not client.get(endpoint).json()["records"]
+
+
+def test_history_statistics(client):
+    from backend.metrics import busy_time
+
+    assert busy_time([(10, 30), (0, 20), (1, 5), (50, 60)]) == 40
+    endpoint = API + "/statistics"
+    empty = client.get(endpoint).json()
+    assert empty["failure_rate"] is None and empty["throughput"] is None
+    wait(client, submit(client))
+    wait(client, submit(client, {"client_id": "fail"}))
+    d = client.get(endpoint, params={"days": 1, "offset": 480}).json()
+    assert d["counts"] == {"succeeded": 1, "failed": 1}
+    assert d["media_seconds"] == 2 and d["failure_rate"] == 0.5
+    assert d["groups"][0]["count"] == 1
+    assert d["groups"][0]["parallel"] == 1
+    assert d["rtf"] > 0 and d["mean_wait_seconds"] >= 0
+    assert "input_name" not in str(d)
+    assert client.get(endpoint, params={"days": -1}).status_code == 422
+
+
+def test_calibration_threshold_and_cap():
+    from backend.eta import forecast
+
+    t = {
+        "progress": {
+            "transcription": {
+                "peak_parallel": 2,
+                "timing_sample": {"at": 10, "end": 30, "raw": 10},
+            }
+        },
+        "effective": {"model": "small"},
+    }
+    history = [(t, {"transcribing": 30})]
+    assert forecast(t, history * 2, False, 2, 1).correction == 1
+    assert forecast(t, history * 3, False, 1, 1).correction == 1
+    assert forecast(t, history * 3, False, 2, 1).correction == 1.25
+    t["progress"]["transcription"]["timing_sample"]["raw"] = 40
+    assert forecast(t, history * 3, False, 2, 1).correction == 0.75
+
+
+def test_statistics_exclude_wait_between_phases():
+    from backend.metrics import summarize
+
+    class History:
+        def history_rows(self, since):
+            p = dict(
+                transcription=dict(
+                    timing_sample=dict(at=10, end=20, estimate=8, task_estimate=16)
+                ),
+                translation=dict(total_lines=20),
+            )
+            t = dict(
+                status="succeeded",
+                progress=p,
+                effective=dict(
+                    media_seconds=60,
+                    pipeline="balanced",
+                    model="test",
+                    device="cpu",
+                    threads=4,
+                ),
+                request=dict(translation=dict(provider="demo")),
+            )
+            events = [
+                (0, "running", "transcribing"),
+                (20, "queued", "waiting_translation"),
+                (40, "running", "translating"),
+                (50, "succeeded", "completed"),
+            ]
+            yield (
+                json.dumps(t),
+                json.dumps(
+                    [
+                        (f"1970-01-01T00:00:{s:02}+00:00", status, stage)
+                        for s, status, stage in events
+                    ]
+                ),
+            )
+
+    result = summarize(History(), 0, 0)
+    assert result["eta_errors"]["task"]["mean_absolute_seconds"] == 4
+    assert result["eta_errors"]["transcription"]["mean_absolute_seconds"] == 2
+    assert result["mean_wait_seconds"] == 20
+    assert result["lines_per_minute"] == 120
+    assert result["throughput"] == 3
+
+
+def test_legacy_measurement(env):
+    import asyncio
+
+    c, engine = env
+    rt = Runtime(c, engine)
+    try:
+        q = Submit()
+        task = rt.db.create("old", q, engine.prepare(q), "file.wav", None, None)
+        rt.upload(task).parent.mkdir(parents=True)
+        rt.upload(task).write_bytes(wav())
+        rt.db.set(task, "running", "transcribing")
+        rt.db.set(task, "succeeded", "completed")
+        asyncio.run(rt.measure_legacy())
+        current = rt.db.get("old")
+        assert current["effective"].pop("media_seconds") == 2
+        assert current == task
+    finally:
+        rt.db.close()

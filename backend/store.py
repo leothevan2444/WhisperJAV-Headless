@@ -25,6 +25,7 @@ def dump(x):
 
 class Store:
     def __init__(self, root):
+        self.tag_revision = 0
         root.mkdir(parents=True, exist_ok=True)
         self.lock = (root / "scheduler.lock").open("a")
         fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -82,6 +83,7 @@ class Store:
                 "标签已被其他客户端修改，请重新打开编辑窗口",
                 409,
             )
+            self.tag_revision += 1
             t["tags"] = body.tags
             c.exec_driver_sql("UPDATE tasks SET body=? WHERE id=?", (dump(t), id))
         return t
@@ -117,20 +119,27 @@ class Store:
             )
         ]
 
-    def performance_history(self):
-        # Fetch only stage boundaries, never the full log of each attempt.
-        records = self.rows("""
+    def history_rows(self, since=None, recent=False):
+        condition = (
+            "status='succeeded' ORDER BY ended_at DESC LIMIT 64"
+            if recent
+            else "ended_at IS NOT NULL AND (? IS NULL OR ended_at>=?)"
+        )
+        return self.rows(
+            f"""
             SELECT t.body, (
                 SELECT json_group_array(json_array(json_extract(body,'$.at'),
                     json_extract(body,'$.status'), json_extract(body,'$.stage')))
                 FROM (SELECT body FROM task_events WHERE task=t.id
                       AND attempt=json_extract(t.body,'$.attempt') ORDER BY seq)
             )
-            FROM (SELECT id,body FROM tasks WHERE status='succeeded'
-                  ORDER BY ended_at DESC LIMIT 64) t
-            WHERE json_extract(t.body,'$.progress.elapsed_seconds') IS NOT NULL
-        """)
-        for body, events in records:
+            FROM (SELECT id,body FROM tasks WHERE {condition}) t
+        """,
+            *(() if recent else (since, since)),
+        )
+
+    def performance_history(self):
+        for body, events in self.history_rows(recent=True):
             points = json.loads(events)
             durations = {}
             for (start, status, stage), (end, _, _) in zip(points, points[1:]):
@@ -139,7 +148,9 @@ class Store:
                         datetime.fromisoformat(end) - datetime.fromisoformat(start)
                     ).total_seconds()
                     durations[stage] = durations.get(stage, 0) + max(0, delta)
-            yield json.loads(body), durations
+            t = json.loads(body)
+            if "elapsed_seconds" in t["progress"]:
+                yield t, durations
 
     def pending(self):
         return [
@@ -272,6 +283,7 @@ class Store:
                 c.exec_driver_sql(
                     "INSERT INTO idempotency_keys VALUES(?,?,?)", (key, digest, id)
                 )
+            self.tag_revision += 1
             t["subscriptions"] = subscriptions(c, q.webhooks)
             self.write(
                 c,
@@ -284,6 +296,15 @@ class Store:
     def write(self, c, t, status, stage, **kw):
         ts = now()
         previous = t.get("status")
+        if (
+            previous == "running"
+            and t["stage"] in ("transcribing", "translating")
+            and stage != t["stage"]
+        ):
+            key = "translation" if t["stage"] == "translating" else "transcription"
+            sample = t["progress"].get(key, {}).get("timing_sample")
+            if sample:
+                sample.setdefault("end", datetime.fromisoformat(ts).timestamp())
         first = status == "running" and not t["started_at"]
         if status != "queued":
             t.pop("front", None)
@@ -388,5 +409,6 @@ class Store:
             return bool(got)
 
     def delete(self, id):
+        self.tag_revision += 1
         with self.db.begin() as c:
             c.exec_driver_sql("DELETE FROM tasks WHERE id=?", (id,))

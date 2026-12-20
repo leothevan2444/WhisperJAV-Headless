@@ -19,6 +19,7 @@ from starlette.datastructures import UploadFile
 
 from . import admin, auth, webhooks
 from .files import AUDIO, VIDEO, inspect, normalize_subtitle
+from .metrics import summarize
 from .progress import snapshot
 from .runtime import Runtime
 from .schema import (
@@ -114,10 +115,14 @@ def create_app(cfg=None, engine=None):
         app.state.runtime = rt
         app.state.access = auth.Access(rt.db, rt.root / "database" / "access.secret")
         loop = asyncio.create_task(rt.loop())
+        measurements = asyncio.create_task(rt.measure_legacy())
         notify = asyncio.create_task(webhooks.loop(rt.db))
         try:
             yield
         finally:
+            measurements.cancel()
+            with suppress(asyncio.CancelledError):
+                await measurements
             notify.cancel()
             with suppress(asyncio.CancelledError):
                 await notify
@@ -129,7 +134,7 @@ def create_app(cfg=None, engine=None):
     rt = None
     app = FastAPI(
         title="WhisperJAV Headless",
-        version="0.10.0",
+        version="0.11.0",
         lifespan=lifetime,
         docs_url=None,
         redoc_url=None,
@@ -173,15 +178,25 @@ def create_app(cfg=None, engine=None):
         ) and c.execution.device in ["auto", *rt.engine.devices]
         return JSONResponse({"ready": ok}, 200 if ok else 503)
 
+    @app.get(API + "/statistics", summary="按结束日期统计保留任务的最后一次尝试")
+    async def statistics(
+        days: int = Query(7, ge=0, le=365), offset: int = Query(0, ge=-720, le=840)
+    ):
+        return await asyncio.to_thread(summarize, rt.db, days, offset)
+
     @app.get(API + "/status")
     async def status():
+        counts = rt.db.counts()
         return dict(
             headless_version=app.version,
             scheduler=rt.mode,
             disk=rt.disk(),
-            drained=not rt.active and not rt.db.pending(),
+            drained=not rt.active
+            and not any(counts.get(k) for k in ("running", "queued", "canceling")),
+            hooks_revision=rt.hooks_revision,
+            tag_revision=str(rt.db.tag_revision),
             settings_revision=app.state.settings.revision,
-            counts=rt.db.counts(),
+            counts=counts,
             by_type=rt.db.by_type(),
             waiting=rt.db.waiting(),
             active=Counter(slot for _, slot, _ in rt.active.values()),

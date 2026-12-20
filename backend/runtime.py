@@ -15,7 +15,7 @@ from pathlib import Path
 
 from .engine import Engine, config_ref, key, provider_ref, usable
 from .eta import Forecast, forecast
-from .files import cues, publish, validate
+from .files import cues, inspect, publish, validate
 from .progress import SCENE, Reporter, predict
 from .schema import TranslateOptions, require
 from .store import FINAL, Store
@@ -36,6 +36,7 @@ class Runtime:
         rows = self.db.rows("SELECT value FROM controls WHERE name='scheduler'")
         self.mode = rows[0][0] if rows else "normal"
         self.engine = engine or Engine(c)
+        self.hooks_revision = 0
         self.active = {}
         self.probe_lock = asyncio.Lock()
         self.stopping = False
@@ -140,6 +141,29 @@ class Runtime:
             job = asyncio.create_task(self.run(t, tr))
             self.active[id] = (job, slot, t)
             job.add_done_callback(lambda _, i=id: self.active.pop(i, None))
+
+    async def measure_legacy(self):
+        # Only legacy tasks lack the key. Process at most one local file at a time.
+        for (task_id,) in self.db.rows("""SELECT id FROM tasks WHERE status='succeeded'
+            AND json_extract(body,'$.task_type')='transcribe'
+            AND json_type(body,'$.effective.media_seconds') IS NULL ORDER BY seq DESC"""):
+            try:
+                t = self.db.get(task_id)
+                if not self.input_available(t):
+                    continue
+                seconds = await inspect(self.upload(t))
+                if seconds:
+                    with self.db.db.begin() as c:
+                        c.exec_driver_sql(
+                            """UPDATE tasks SET body=json_set(body,'$.effective.media_seconds',?)
+                            WHERE id=? AND status='succeeded' AND json_type(body,'$.effective.media_seconds') IS NULL""",
+                            (seconds, task_id),
+                        )
+            except Exception as ex:
+                logging.warning(
+                    "Historical duration unavailable (%s)", type(ex).__name__
+                )
+            await asyncio.sleep(0.1)
 
     async def loop(self):
         while True:

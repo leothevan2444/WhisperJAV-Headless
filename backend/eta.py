@@ -70,6 +70,7 @@ class Forecast:
     tail: float = 0
     following: float | None = 0
 
+    correction: float = 1.0
     scene_cost: float | None = None
     scene_translation: float | None = None
 
@@ -99,10 +100,22 @@ def forecast(t, history, translate, parallel, translation_parallel):
     media = t["effective"].get("media_seconds")
     asr, density, translation, tails = [], [], [], []
     scene_cost, scene_density = [], []
+    ratios = []
     for old, durations in history:
         op = old["progress"]
         a = op.get("transcription", {})
         tr = op.get("translation", {})
+        part = tr if translate else a
+        sample = part.get("timing_sample")
+        if (
+            sample
+            and sample.get("end")
+            and durations.get("translating" if translate else "transcribing")
+            and signature(t, translate) == signature(old, translate)
+        ):
+            actual = sample["end"] - sample["at"]
+            if actual >= 5 and sample["raw"] >= 5:
+                ratios.append((part.get("peak_parallel"), actual / sample["raw"]))
         if not translate and a and signature(t, False) == signature(old, False):
             length = old["effective"].get("media_seconds")
             count = a.get("peak_parallel")
@@ -144,6 +157,9 @@ def forecast(t, history, translate, parallel, translation_parallel):
             if translate:
                 tails.append((count, tail))
     result = Forecast(tail=typical(tails, parallel) or 0)
+    matching = [ratio for count, ratio in ratios if count == parallel]
+    if len(matching) >= 3:
+        result.correction = min(1.25, max(0.75, median(matching)))
     rate = typical(translation, translation_parallel)
     if translate:
         if rate:

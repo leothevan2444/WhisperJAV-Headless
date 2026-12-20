@@ -121,6 +121,7 @@ async def save(request: Request, body: Hook):
             "UPDATE deliveries SET due=NULL,result='disabled' WHERE name=? AND version<>? AND due IS NOT NULL",
             (body.name, version),
         )
+    request.app.state.runtime.hooks_revision += 1
     return await configuration(request)
 
 
@@ -132,6 +133,7 @@ async def remove(name: str, request: Request):
             "UPDATE deliveries SET due=NULL,result='disabled' WHERE name=? AND due IS NOT NULL",
             (name,),
         )
+    request.app.state.runtime.hooks_revision += 1
     return await configuration(request)
 
 

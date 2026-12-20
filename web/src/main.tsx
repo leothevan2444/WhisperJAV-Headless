@@ -132,6 +132,7 @@ function Select({
     </label>
   );
 }
+import { Statistics } from "./statistics";
 import { Webhooks } from "./webhooks";
 import { uploads, upload, type UploadItem } from "./upload";
 function Submit({
@@ -1363,6 +1364,13 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
       pending(false);
     }
   }
+  const metadata = useRef({ revision: "", tags: "", at: 0 });
+  const [visible, setVisible] = useState(!document.hidden);
+  useEffect(() => {
+    const changed = () => setVisible(!document.hidden);
+    document.addEventListener("visibilitychange", changed);
+    return () => document.removeEventListener("visibilitychange", changed);
+  }, []);
   const size = 50;
   const reload = () => refresh((v) => v + 1);
   const id = ids[ids.length - 1] || "";
@@ -1384,6 +1392,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
   }, [term, search]);
   useEffect(() => {
     let live = true,
+      delay = 3000,
       timer: number;
     async function load() {
       try {
@@ -1397,19 +1406,41 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
           ...(kind && { task_type: kind }),
           ...(filter && { status: filter }),
         });
-        const [s, l, c, a, tags] = await Promise.all([
+        const [s, l] = await Promise.all([
           api("status"),
           api("tasks?" + params),
-          api("admin/settings"),
-          api("capabilities"),
-          api("tags"),
+        ]);
+        if (!live) return;
+        const key = [
+          s.headless_version,
+          s.settings_revision,
+          s.hooks_revision,
+          s.ready,
+        ].join(":");
+        const stale =
+          metadata.current.revision !== key ||
+          Date.now() - metadata.current.at > 60000;
+        const [c, a, tags] = await Promise.all([
+          stale ? api("admin/settings") : null,
+          stale ? api("capabilities") : null,
+          stale || s.tag_revision !== metadata.current.tags
+            ? api("tags")
+            : null,
         ]);
         if (!live) return;
         stats(s);
-        setTagIndex(tags);
+        if (tags) {
+          setTagIndex(tags);
+          metadata.current.tags = s.tag_revision;
+        }
         rows(l);
-        configure(c);
-        cap(a);
+        if (c && a) {
+          configure(c);
+          cap(a);
+          metadata.current.revision = key;
+          metadata.current.at = Date.now();
+        }
+        delay = s.drained ? 6000 : 3000;
         fail("");
         if (page && page * size >= l.total)
           offset(Math.max(0, Math.ceil(l.total / size) - 1));
@@ -1419,40 +1450,48 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
       } catch (ex) {
         if (live) fail(String(ex));
       }
-      if (live) timer = window.setTimeout(load, 3000);
+      if (live) timer = window.setTimeout(load, visible ? delay : 45000);
     }
     load();
     return () => {
       live = false;
       clearTimeout(timer);
     };
-  }, [kind, tag, filter, search, page, sort, desc, tick, id]);
+  }, [kind, tag, filter, search, page, sort, desc, tick, id, visible]);
   useEffect(() => {
     if (!id) {
       setDetail(undefined);
       return;
     }
     let live = true,
+      delay = 3000,
       timer: number;
     async function load() {
       try {
         const t = await api("tasks/" + id);
-        if (live) setDetail(t);
+        if (live) {
+          setDetail(t);
+          delay = terminal(t) ? 12000 : 3000;
+        }
       } catch (ex) {
         if (live) {
           error(String(ex));
           setDetail(undefined);
         }
       }
-      if (live) timer = window.setTimeout(load, 3000);
+      if (live) timer = window.setTimeout(load, visible ? delay : 45000);
     }
     load();
     return () => {
       live = false;
       clearTimeout(timer);
     };
-  }, [id, tick]);
+  }, [id, tick, visible]);
   function show(name: string) {
+    if (!name && modal === "服务设置") {
+      metadata.current.at = 0;
+      reload();
+    }
     error("");
     setDropped([]);
     setSource(
@@ -1876,6 +1915,10 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
           提交任务
         </button>
         {taskActions(false)}
+        <button disabled={!status} onClick={() => show("性能统计")}>
+          <Icon name="signal" />
+          性能统计
+        </button>
         <button disabled={!status} onClick={() => show("调度管理")}>
           <Icon name="settings" />
           调度管理
@@ -1884,6 +1927,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
         <button
           onClick={() => {
             error("");
+            metadata.current.at = 0;
             reload();
           }}
         >
@@ -2262,7 +2306,9 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
           }}
           busy={busy}
         >
-          {modal === "显示列" ? (
+          {modal === "性能统计" ? (
+            <Statistics api={api} duration={duration} label={text} />
+          ) : modal === "显示列" ? (
             <section className="grid">
               {defaultColumns.map((k) => (
                 <label key={k}>
