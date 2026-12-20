@@ -111,7 +111,17 @@ export function ServiceEditor({
           type="number"
           required
           min={["min_free_mb", "recovery_attempts"].includes(k) ? 0 : 1}
-          max={k === "recovery_attempts" ? 10 : undefined}
+          max={
+            (
+              {
+                recovery_attempts: 10,
+                sample_seconds: 60,
+                idle_sample_seconds: 300,
+                raw_hours: 168,
+                minute_days: 365,
+              } as Record<string, number>
+            )[k]
+          }
           step={1}
           value={current[section][k]}
           onChange={(e) =>
@@ -226,6 +236,16 @@ export function ServiceEditor({
               降低并发不会中断正在运行的任务。线程数仅对新任务生效。中断恢复 0
               表示关闭，最多 10 次，重新翻译可能重复计费。
             </p>
+            <h2>资源监控</h2>
+            <div className="grid">
+              {numbers("execution", {
+                sample_seconds: "运行采样间隔（秒）",
+                idle_sample_seconds: "空闲采样间隔（秒）",
+                raw_hours: "原始采样保留（小时）",
+                minute_days: "分钟汇总保留（天）",
+              })}
+            </div>
+            <p>任务资源汇总跟随任务历史保留。采样间隔越短，记录越多。</p>
             <h2>超时（秒）</h2>
             <div className="grid">
               {numbers("execution", {

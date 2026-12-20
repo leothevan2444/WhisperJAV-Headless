@@ -1751,3 +1751,128 @@ def test_legacy_measurement(env):
         assert current == task
     finally:
         rt.db.close()
+
+
+def test_linux_readers(tmp_path):
+    from backend.sampling import PAGE, TICKS, counters, processes, rates
+
+    root = tmp_path
+    (root / "cpu.max").write_text("50000 100000")
+    (root / "cpu.stat").write_text("usage_usec 1500000")
+    (root / "memory.current").write_text("12345")
+    (root / "memory.max").write_text("max")
+    (root / "io.stat").write_text("8:0 rbytes=128 wbytes=32\n8:1 rbytes=256 wbytes=96")
+    point = rates(dict(cpu=500000, read=128, write=0), counters(root), 2)
+    assert point == dict(
+        cpu_limit=0.5,
+        cpu_cores=0.5,
+        read_bps=128,
+        write_bps=64,
+        memory_bytes=12345,
+        memory_limit=None,
+    )
+    assert rates({}, counters(root), 1)["cpu_cores"] is None
+    for pid, session in [(7, 7), (8, 7), (9, 9)]:
+        path = root / str(pid)
+        path.mkdir()
+        cols = ["0"] * 22
+        cols[0] = "R"
+        cols[3] = str(session)
+        cols[11] = str(TICKS)
+        cols[12] = str(TICKS)
+        cols[19] = "343"
+        cols[21] = "10"
+        (path / "stat").write_text(f"{pid} (test ) child) " + " ".join(cols))
+        (path / "io").write_text("read_bytes: 14\nwrite_bytes: 12")
+    group = processes([7], root)[7]
+    assert len(group) == 2 and group["8", "343"] == (2, 10 * PAGE, 14, 12)
+
+
+def test_monitor_storage_and_retention(env):
+    from backend.monitor import Worker
+
+    c, engine = env
+    rt = Runtime(c, engine)
+    try:
+        q = Submit()
+        t = rt.db.create(
+            "measured",
+            q,
+            engine.prepare(q) | {"media_seconds": 20},
+            "audio.wav",
+            None,
+            None,
+        )
+        rt.db.set(t, "running", "transcribing")
+        monitor = rt.monitor
+        w = Worker(t)
+        w.last = 0
+        w.measure(
+            2, {1: (2, 100, 4, 8), 2: (1, 200, 10, 20)}, "transcribing", monitor.records
+        )
+        w.measure(4, {1: (5, 200, 12, 32)}, "postprocessing", monitor.records)
+        now = 1800000000
+        monitor.pending = [
+            dict(at=now + i, cpu_cores=i, memory_bytes=i * 1024) for i in [1, 3]
+        ]
+        monitor.save(now + 4)
+        rt.db.set(t, "succeeded", "completed")
+        info = monitor.details(t["id"])[0]
+        assert info["total"]["avg_cpu"] == 1.5
+        assert info["total"]["avg_rss"] == 250 and info["total"]["peak_rss"] == 300
+        assert info["total"]["read_bytes"] == 22
+        assert info["stages"][1]["write_bytes"] == 24
+        from backend.metrics import summarize
+
+        row = summarize(rt.db, 0, 480)["groups"][0]["resources"]
+        assert row["cpu_seconds"] == 6 and row["cpu_per_media_hour"] == 0.3
+        monitor.records.clear()
+        assert monitor.details(t["id"])[0]["total"] == info["total"]
+        minute = json.loads(
+            rt.db.rows("SELECT body FROM resource_series WHERE resolution=60")[0][0]
+        )
+        assert minute["cpu_cores"] == 2 and minute["peak_cpu_cores"] == 3
+        monitor.save(now + 90000)
+        assert rt.db.rows("select resolution from resource_series") == [(60,)]
+        monitor.save(now + 31 * 86400)
+        assert not rt.db.rows("select * from resource_series")
+        rt.db.delete(t["id"])
+        assert not monitor.details(t["id"])
+    finally:
+        rt.db.close()
+
+
+def test_live_monitor(client):
+    task = submit(client, dict(client_id="slow"))
+    wait(client, task, ["running"])
+    link = url + "/" + task["id"]
+    for _ in range(50):
+        resources = client.get(link).json()["resources"]
+        if resources:
+            break
+        time.sleep(0.1)
+    assert resources and resources[0]["total"]["peak_rss"] > 0
+    assert client.get(API + "/status").json()["resources"]["at"] > 0
+    assert client.get(API + "/resources").json()["points"]
+    assert client.get(API + "/resources?minutes=1440").json()["resolution"] == 60
+    assert client.get(API + "/resources?minutes=0").status_code == 422
+    client.post(link + "/cancel")
+    assert wait(client, task)["resources"]
+
+
+def test_optional_nvidia_metrics(monkeypatch):
+    from backend.sampling import gpu
+
+    monkeypatch.setattr(
+        subprocess,
+        "check_output",
+        lambda *args, **kwargs: "20, 200, 1024\n40, 300, 2048\n",
+    )
+    assert gpu(None) == {}
+    assert gpu("mock") == dict(
+        gpu_percent=30, vram_bytes=500 * 1024**2, vram_limit=3072 * 1024**2
+    )
+    monkeypatch.setattr(
+        subprocess, "check_output", lambda *args, **kwargs: "N/A, 200, 512\n"
+    )
+    assert gpu("mock") == {}

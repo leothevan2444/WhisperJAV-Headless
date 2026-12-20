@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { memory, cores } from "./resources";
 type Dict = Record<string, any>;
 export function Statistics({
   api,
@@ -90,6 +91,12 @@ export function Statistics({
                     "任务",
                     "平均速度",
                     "吞吐",
+                    "采样任务",
+                    "平均 CPU",
+                    "峰值 CPU",
+                    "平均 RSS",
+                    "峰值 RSS",
+                    "核时 / 媒体小时",
                   ].map((h) => (
                     <th key={h}>{h}</th>
                   ))}
@@ -113,6 +120,12 @@ export function Statistics({
                         g.throughput,
                         g.phase === "translation" ? " 条/分" : "×",
                       ),
+                      g.resources?.tasks ?? 0,
+                      cores(g.resources?.avg_cpu),
+                      cores(g.resources?.peak_cpu),
+                      memory(g.resources?.avg_rss),
+                      memory(g.resources?.peak_rss),
+                      number(g.resources?.cpu_per_media_hour),
                     ].map((v, j) => (
                       <td key={j}>{v ?? "—"}</td>
                     ))}
@@ -121,6 +134,9 @@ export function Statistics({
               </tbody>
             </table>
           </div>
+          <p>
+            资源列仅汇总有采样的成功任务。峰值为单项任务最高采样值，平均值按采样时长加权。
+          </p>
           <h3>预计剩余时间 · 平均绝对误差</h3>
           {Object.entries({
             task: "整项任务",

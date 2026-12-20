@@ -37,6 +37,10 @@ class Storage(Strict):
 
 
 class Execution(Strict):
+    sample_seconds: int = Field(2, ge=1, le=60)
+    idle_sample_seconds: int = Field(15, ge=1, le=300)
+    raw_hours: int = Field(24, ge=1, le=168)
+    minute_days: int = Field(30, ge=1, le=365)
     device: Literal["cpu", "cuda", "auto"] = "cpu"
     recovery_attempts: int = Field(0, ge=0, le=10)
     max_cpu_tasks: PositiveInt = 1

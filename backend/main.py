@@ -116,10 +116,14 @@ def create_app(cfg=None, engine=None):
         app.state.access = auth.Access(rt.db, rt.root / "database" / "access.secret")
         loop = asyncio.create_task(rt.loop())
         measurements = asyncio.create_task(rt.measure_legacy())
+        sampling = asyncio.create_task(rt.monitor.loop())
         notify = asyncio.create_task(webhooks.loop(rt.db))
         try:
             yield
         finally:
+            sampling.cancel()
+            with suppress(asyncio.CancelledError):
+                await sampling
             measurements.cancel()
             with suppress(asyncio.CancelledError):
                 await measurements
@@ -134,7 +138,7 @@ def create_app(cfg=None, engine=None):
     rt = None
     app = FastAPI(
         title="WhisperJAV Headless",
-        version="0.11.0",
+        version="0.12.0",
         lifespan=lifetime,
         docs_url=None,
         redoc_url=None,
@@ -184,11 +188,23 @@ def create_app(cfg=None, engine=None):
     ):
         return await asyncio.to_thread(summarize, rt.db, days, offset)
 
+    @app.get(
+        API + "/resources",
+        summary="容器资源时间序列，最近一小时使用原始采样，更长时间使用分钟均值",
+    )
+    async def resources(
+        minutes: int = Query(60, ge=1, le=1440),
+        until: float | None = Query(None, ge=0, allow_inf_nan=False),
+        after: float = Query(0, ge=0, allow_inf_nan=False),
+    ):
+        return JSONResponse(rt.monitor.history(minutes, until, after))
+
     @app.get(API + "/status")
     async def status():
         counts = rt.db.counts()
         return dict(
             headless_version=app.version,
+            resources=rt.monitor.latest,
             scheduler=rt.mode,
             disk=rt.disk(),
             drained=not rt.active
@@ -424,6 +440,7 @@ def create_app(cfg=None, engine=None):
             durations[a["stage"]] = round(durations.get(a["stage"], 0) + seconds, 3)
         return snapshot(t) | dict(
             stage_seconds=durations,
+            resources=rt.monitor.details(id),
             attempts=rt.db.related(id, "attempts"),
             input_available=rt.input_available(t),
             translation_retry=t["status"] == "failed" and rt.translation_retry(t),

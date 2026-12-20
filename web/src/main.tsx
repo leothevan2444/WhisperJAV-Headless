@@ -132,6 +132,7 @@ function Select({
     </label>
   );
 }
+import { Resources, ResourceBadge, TaskResources } from "./resources";
 import { Statistics } from "./statistics";
 import { Webhooks } from "./webhooks";
 import { uploads, upload, type UploadItem } from "./upload";
@@ -1097,6 +1098,7 @@ function Info({
 }) {
   const e = t.effective,
     q = t.request;
+  if (tab === "资源占用") return <TaskResources task={t} label={text} />;
   if (tab === "执行记录")
     return (
       <div className="history">
@@ -2221,7 +2223,13 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
           {id && (
             <section className="inspector">
               <div className="tabs">
-                {["任务详情", "生效参数", "提交内容", "执行记录"].map((v) => (
+                {[
+                  "任务详情",
+                  "生效参数",
+                  "提交内容",
+                  "资源占用",
+                  "执行记录",
+                ].map((v) => (
                   <button
                     key={v}
                     className={tab === v && !collapsed ? "chosen" : ""}
@@ -2276,6 +2284,10 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
                 {status.waiting[k] > 0 && " · 等待 " + status.waiting[k]}
               </span>
             ))}
+            <ResourceBadge
+              point={status.resources}
+              open={() => show("资源监控")}
+            />
             <span className="wide">
               每任务 {settings?.execution.cpu_threads_per_task} 线程
             </span>
@@ -2306,7 +2318,9 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
           }}
           busy={busy}
         >
-          {modal === "性能统计" ? (
+          {modal === "资源监控" ? (
+            <Resources api={api} />
+          ) : modal === "性能统计" ? (
             <Statistics api={api} duration={duration} label={text} />
           ) : modal === "显示列" ? (
             <section className="grid">

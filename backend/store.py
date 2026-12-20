@@ -125,9 +125,17 @@ class Store:
             if recent
             else "ended_at IS NOT NULL AND (? IS NULL OR ended_at>=?)"
         )
+        body = (
+            "t.body"
+            if recent
+            else """json_set(t.body,'$.usage',(
+            SELECT json_group_array(json_object('phase',phase,'data',json(body)))
+            FROM resource_usage WHERE task=t.id AND attempt=json_extract(t.body,'$.attempt')
+        ))"""
+        )
         return self.rows(
             f"""
-            SELECT t.body, (
+            SELECT {body}, (
                 SELECT json_group_array(json_array(json_extract(body,'$.at'),
                     json_extract(body,'$.status'), json_extract(body,'$.stage')))
                 FROM (SELECT body FROM task_events WHERE task=t.id

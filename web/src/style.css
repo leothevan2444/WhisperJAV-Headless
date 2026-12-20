@@ -990,3 +990,74 @@ dialog:has(.statsView) {
 .statsView .tabs {
   overflow: auto;
 }
+footer .resourceBadge {
+  font-size: inherit;
+  white-space: nowrap;
+  color: #185474;
+  font-variant-numeric: tabular-nums;
+}
+dialog:has(.monitor) {
+  width: min(760px, 96vw);
+}
+.monitor .tabs,
+.chart div,
+.chart small,
+.liveNumbers {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.chart,
+.liveNumbers,
+.resourceDetail {
+  font-variant-numeric: tabular-nums;
+}
+.chart {
+  margin: 12px 0;
+}
+.chart div span {
+  margin-left: auto;
+}
+.chart small {
+  justify-content: space-between;
+  color: #4d6272;
+}
+.chart svg {
+  display: block;
+  width: 100%;
+  height: 92px;
+  background: #f7fafc;
+  cursor: crosshair;
+  border-inline: 1px solid var(--line);
+}
+.liveNumbers {
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line);
+  column-gap: 16px;
+}
+.monitor p,
+.resourceDetail p {
+  color: #516373;
+  font-size: 12px;
+}
+.resourceDetail table {
+  table-layout: auto;
+  min-width: 740px;
+  margin-top: 5px;
+}
+.resourceDetail th,
+.resourceDetail td {
+  width: auto;
+  padding: 3px 6px;
+}
+.resourceDetail tbody tr {
+  cursor: default;
+  user-select: text;
+}
+.resourceDetail tbody tr:first-child {
+  background: #e4f0f9;
+}
+.resourceDetail .statsScroll {
+  max-height: none;
+}

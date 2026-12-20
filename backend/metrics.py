@@ -5,6 +5,8 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from statistics import mean
 
+from .monitor import summary
+
 
 def ratio(a, b):
     return round(a / b, 4) if b else None
@@ -31,7 +33,17 @@ def summarize(db, days, offset):
     states, errors = Counter(), Counter()
     waits = []
     windows = []
-    groups = defaultdict(lambda: dict(count=0, units=0, seconds=0, windows=[]))
+    groups = defaultdict(
+        lambda: dict(
+            count=0,
+            units=0,
+            seconds=0,
+            windows=[],
+            records=[],
+            sample_units=0,
+            measured=0,
+        )
+    )
     deviations = defaultdict(list)
     media = lines = asr_time = translation_time = 0
     for body, events in db.history_rows(since):
@@ -101,6 +113,11 @@ def summarize(db, days, offset):
                 tr = t["request"]["translation"]
                 label = (tr.get("provider"), tr.get("model"), tr.get("target"), None)
             row = groups[phase, *label, part.get("peak_parallel")]
+            usage = [u["data"] for u in t.get("usage", []) if u["phase"] == phase]
+            if usage:
+                row["records"].extend(usage)
+                row["sample_units"] += units
+                row["measured"] += 1
             row["count"] += 1
             row["units"] += units
             row["seconds"] += seconds
@@ -109,9 +126,18 @@ def summarize(db, days, offset):
     for (phase, engine, model, device, threads, parallel), row in groups.items():
         factor = 60 if phase == "translation" else 1
         units = row["units"] * factor
+        usage = summary(row["records"])
+        if usage:
+            usage["tasks"] = row["measured"]
+            usage["cpu_per_media_hour"] = (
+                ratio(usage["cpu_seconds"], row["sample_units"])
+                if phase == "transcription"
+                else None
+            )
         breakdown.append(
             dict(
                 phase=phase,
+                resources=usage,
                 engine=engine,
                 model=model,
                 device_or_target=device,

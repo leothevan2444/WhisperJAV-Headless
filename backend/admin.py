@@ -209,6 +209,7 @@ class ServiceSettings:
         c.logging = form.logging.model_dump()
         c.translation = form.translation
         self.rt.update_limits()
+        self.rt.monitor.wake.set()
         for name in ["", "uvicorn", "uvicorn.error"]:
             logging.getLogger(name).setLevel(form.logging.level)
 

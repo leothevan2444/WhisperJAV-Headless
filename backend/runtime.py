@@ -16,6 +16,7 @@ from pathlib import Path
 from .engine import Engine, config_ref, key, provider_ref, usable
 from .eta import Forecast, forecast
 from .files import cues, inspect, publish, validate
+from .monitor import Monitor
 from .progress import SCENE, Reporter, predict
 from .schema import TranslateOptions, require
 from .store import FINAL, Store
@@ -35,6 +36,7 @@ class Runtime:
         self.db = Store(self.root / "database")
         rows = self.db.rows("SELECT value FROM controls WHERE name='scheduler'")
         self.mode = rows[0][0] if rows else "normal"
+        self.monitor = Monitor(self.db, c)
         self.engine = engine or Engine(c)
         self.hooks_revision = 0
         self.active = {}
@@ -182,6 +184,7 @@ class Runtime:
         for j in jobs:
             j.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)
+        self.monitor.flush()
         self.db.close()
 
     def edit_tags(self, id, body):
@@ -337,6 +340,7 @@ class Runtime:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
+        self.monitor.attach(proc.pid, t)
         incomplete = False
         try:
             if params:
@@ -369,6 +373,7 @@ class Runtime:
                 raise Failure("translation_failed" if params else "engine_failed")
             return incomplete
         finally:
+            self.monitor.detach(proc.pid)
             reporter.close()
             if proc.returncode is None:
                 try:
@@ -600,6 +605,7 @@ class Runtime:
             )
             self.db.set(t, "failed", t["stage"], error=reason)
         finally:
+            self.monitor.release(t["id"], t["attempt"])
             for src in (path / "temp").glob("source.*"):
                 src.unlink(missing_ok=True)
             if t["status"] != "failed":

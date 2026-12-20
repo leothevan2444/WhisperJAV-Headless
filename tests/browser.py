@@ -491,6 +491,26 @@ with tempfile.TemporaryDirectory() as tmp:
             click("全部历史")
             expect(page.locator("dialog")).to_contain_text("峰值并发")
             page.keyboard.press("Escape")
+            click("资源监控")
+            expect(page.locator("dialog .chart")).to_have_count(3)
+            click("近 6 小时")
+            expect(page.locator("dialog")).to_contain_text("分钟均值")
+            page.set_viewport_size({"width": 375, "height": 800})
+            assert page.locator("dialog .content").evaluate(
+                "el=>el.scrollWidth<=el.clientWidth"
+            )
+            page.keyboard.press("Escape")
+            page.set_viewport_size({"width": 1280, "height": 720})
+            page.locator("nav").get_by_text("提交任务").click()
+            page.get_by_label("音频或视频").set_input_files(str(root / "demo.wav"))
+            page.get_by_text("高级参数", exact=True).click()
+            page.get_by_label("客户端标识", exact=True).fill("slow")
+            click("加入队列")
+            click("资源占用")
+            expect(page.locator(".resourceDetail")).to_contain_text(
+                "峰值内存", timeout=10000
+            )
+            expect(page.locator(".resourceDetail")).to_contain_text("累计 CPU 秒")
             browser.close()
     finally:
         server.should_exit = True
