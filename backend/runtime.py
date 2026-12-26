@@ -13,9 +13,12 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import local_translation
 from .engine import Engine, config_ref, key, provider_ref, usable
 from .eta import Forecast, forecast
 from .files import cues, inspect, publish, validate
+from .llama_server import LlamaServer
+from .local_models import LocalError, cpu_limit, snapshot
 from .monitor import Monitor
 from .progress import SCENE, Reporter, predict
 from .schema import TranslateOptions, require
@@ -38,6 +41,8 @@ class Runtime:
         self.mode = rows[0][0] if rows else "normal"
         self.monitor = Monitor(self.db, c)
         self.engine = engine or Engine(c)
+        self.local = LlamaServer(self.engine.local, c, self.monitor)
+        self.local_probe = False
         self.hooks_revision = 0
         self.active = {}
         self.probe_lock = asyncio.Lock()
@@ -109,6 +114,7 @@ class Runtime:
                 src.unlink(missing_ok=True)
             if t["status"] == "canceling":
                 self.db.set(t, "canceled", "canceled")
+                self.clear_local(t)
             else:
                 self.db.set(t, "failed", "interrupted", error="service_interrupted")
                 if t.get("recoveries", 0) < self.cfg.execution.recovery_attempts and (
@@ -117,11 +123,45 @@ class Runtime:
                     t["recoveries"] = t.get("recoveries", 0) + 1
                     self.requeue(t)
 
+    def local_busy(self):
+        return self.local_probe or any(
+            slot == "translation" and t["effective"].get("local_translation")
+            for _, slot, t in self.active.values()
+        )
+
     def schedule(self):
         if self.mode == "paused" or self.disk()["blocked"]:
             return
         used = Counter(slot for _, slot, _ in self.active.values())
-        for t in self.db.pending():
+        pending = self.db.pending()
+        busy = self.local_busy()
+        used["translation"] += int(self.local_probe)
+        cap = self.limits["cpu"]
+        local = next(
+            (
+                p
+                for p in self.cfg.translation.providers.values()
+                if p.type == "llama_cpp" and usable(p)
+            ),
+            None,
+        )
+        if local and local.local.cpu_asr_limit:
+            waiting = (
+                self.mode != "pause_translation"
+                and used["translation"] < self.limits["translation"]
+                and any(
+                    not t.get("held")
+                    and t["status"] == "queued"
+                    and t["stage"] == "waiting_translation"
+                    and (spec := t["effective"].get("local_translation"))
+                    and spec["profile"] in local.models
+                    and self.engine.local.status(spec["profile"]) == "ready"
+                    for t in pending
+                )
+            )
+            if busy or waiting:
+                cap = min(cap, local.local.cpu_asr_limit)
+        for t in pending:
             id = t["id"]
             if id in self.active or t.get("held"):
                 continue
@@ -133,12 +173,23 @@ class Runtime:
             slot = "translation" if tr else t["effective"]["device"]
             if used[slot] >= self.limits[slot]:
                 continue
+            spec = t["effective"].get("local_translation") if tr else None
+            if slot == "cpu" and used[slot] >= cap:
+                continue
+            if spec and (
+                busy
+                or used["cpu"] > cap
+                or self.engine.local.status(spec["profile"])
+                in ("checking", "unchecked")
+            ):
+                continue
             if not self.db.claim(
                 t,
                 "running",
                 "translating" if tr else "preparing",
             ):
                 continue
+            busy = busy or bool(spec)
             used[slot] += 1
             job = asyncio.create_task(self.run(t, tr))
             self.active[id] = (job, slot, t)
@@ -170,6 +221,7 @@ class Runtime:
     async def loop(self):
         while True:
             try:
+                await self.local.reap()
                 self.schedule()
                 if time.monotonic() - self.last_sweep >= 60 or not self.last_sweep:
                     self.sweep()
@@ -184,6 +236,7 @@ class Runtime:
         for j in jobs:
             j.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)
+        await self.local.close()
         self.monitor.flush()
         self.db.close()
 
@@ -194,6 +247,10 @@ class Runtime:
         if id in self.active:
             self.active[id][2]["tags"] = t["tags"]
         return dict(id=id, tags=t["tags"])
+
+    def clear_local(self, t):
+        if t["effective"].get("local_translation"):
+            shutil.rmtree(self.folder(t) / "local-translation", ignore_errors=True)
 
     def cancel(self, id):
         t = self.db.get(id)
@@ -212,10 +269,12 @@ class Runtime:
             def confirm(_):
                 if self.db.get(id)["status"] == "canceling":
                     self.db.set(t, "canceled", "canceled")
+                    self.clear_local(t)
 
             job.add_done_callback(confirm)
         else:
             self.db.set(t, "canceled", "canceled")
+            self.clear_local(t)
         return t
 
     def has_original(self, t):
@@ -275,6 +334,8 @@ class Runtime:
             if age >= r.history_days:
                 self.remove(t)
                 continue
+            if age * 24 >= r.failed_temp_hours and t["status"] == "failed":
+                self.clear_local(t)
             if age >= r.uploads_days:
                 shutil.rmtree(self.root / "uploads" / t["id"], ignore_errors=True)
             if age >= r.artifacts_days:
@@ -438,6 +499,25 @@ class Runtime:
         )
 
     async def test_provider(self, name, p, model):
+        if p.type == "llama_cpp":
+            require(
+                not self.local_busy()
+                and sum(slot == "translation" for _, slot, _ in self.active.values())
+                < self.limits["translation"],
+                "翻译槽忙，请稍后重试",
+                409,
+            )
+            require(p.local.threads <= cpu_limit(), "翻译线程超过可用 CPU 数")
+            self.local_probe = True
+            try:
+                async with self.local.session(p.local):
+                    await self.local.ensure(snapshot(model, p.local.threads), p.local)
+                    local_translation.clean(await self.local.generate("こんにちは。"))
+            except Exception:
+                require(False, "本地推理失败，请检查权重、线程和可用内存", 502)
+            finally:
+                self.local_probe = False
+            return
         tr = TranslateOptions(
             provider=name, model=model, target="english", tone="standard"
         )
@@ -499,18 +579,31 @@ class Runtime:
             raise Failure("input_missing")
         shutil.copyfile(original, src)
         out = self.attempt(t) / "output" / "translated.srt"
-        params = self.translation_params(tr, p, t["effective"]["language"])
         total = len(cues(src))
         tr_progress = t["progress"]["translation"]
         tr_progress.update(total_lines=total, percent=0)
         estimate = self.estimate(t, True)
         self.db.save_progress(t)
-        incomplete = await self.execute(
-            t,
-            [self.engine.python, worker, "translate", str(src), str(out)],
-            params,
-            estimate,
-        )
+        if p.type == "llama_cpp":
+            spec = t["effective"].get("local_translation")
+            if (
+                not spec
+                or spec["threads"] > cpu_limit()
+                or snapshot(tr["model"], spec["threads"]) != spec
+            ):
+                raise Failure("translation_config_changed")
+            await local_translation.translate(self, t, src, out, p, estimate)
+            if cues(src) != cues(out):
+                raise Failure("invalid_output")
+            incomplete = False
+        else:
+            params = self.translation_params(tr, p, t["effective"]["language"])
+            incomplete = await self.execute(
+                t,
+                [self.engine.python, worker, "translate", str(src), str(out)],
+                params,
+                estimate,
+            )
         count = len(cues(out)) if out.is_file() else 0
         if not count:
             raise Failure("translation_missing")
@@ -525,7 +618,10 @@ class Runtime:
         self.db.set(t, "running", "finalizing")
         if incomplete:
             t["warnings"].append("translation_incomplete")
+        started = time.monotonic()
         await self.export(t, out, "translation", incomplete)
+        if p.local:
+            tr_progress["export_seconds"] = round(time.monotonic() - started, 3)
         if incomplete:
             raise Failure("translation_incomplete")
         tr_progress.update(percent=100, completed_lines=total)
@@ -584,9 +680,11 @@ class Runtime:
                 elif not await self.recognize(t):
                     return
                 self.db.set(t, "succeeded", "completed")
+                self.clear_local(t)
         except asyncio.CancelledError:
             if t["status"] == "canceling":
                 self.db.set(t, "canceled", "canceled")
+                self.clear_local(t)
             elif not self.stopping:
                 self.db.set(t, "failed", "interrupted", error="service_interrupted")
             # During shutdown leave running attempts for startup recovery.
@@ -598,7 +696,7 @@ class Runtime:
                 if isinstance(ex, (KeyError, ValueError))
                 else "worker_error"
             )
-            if isinstance(ex, Failure) or str(ex) in [
+            if isinstance(ex, (Failure, LocalError)) or str(ex) in [
                 "engine_failed",
                 "engine_skipped",
                 "missing_output",

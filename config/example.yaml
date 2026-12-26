@@ -50,7 +50,16 @@ translation:
   max_batch_size: 30
   temperature: null
   top_p: null
+  # 内置日语到简体中文。挂载已校验权重后可将下一行替换为下方配置。
   providers: {}
+  # providers:
+  #   llama_cpp:
+  #     type: llama_cpp
+  #     enabled: true
+  #     models: [quality, speed]
+  #     default_model: quality
+  #     max_retries: 1
+  #     local: {threads: 8, idle_seconds: 300, cpu_asr_limit: 3}
 retention:
   uploads_days: 7
   artifacts_days: 30

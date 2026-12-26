@@ -126,6 +126,21 @@ curl -fsS "${auth[@]}" -X POST "$API/tasks/$source_id/translate"
 
 每个任务可选择一种翻译目标。GET /api/v1/capabilities 返回 translation_sources、translation_targets、translation_defaults 和 providers。translation_presets 是离线候选，实际可选服务和许可模型以 providers 为准。没有可用服务时，要求翻译的请求返回 422，整个任务不会入队。
 
+#### 内置日中翻译
+
+在 `providers` 中选择 `type=llama_cpp` 的服务。下例假设管理员使用 Web 预设 ID `llama_cpp`。此服务只支持 `japanese` → `chinese`，使用 CPU，逐条生成简体中文。配置成默认服务后，上面三个带翻译的示例均可直接使用。若必须使用本地翻译，显式指定该服务 ID，并确保管理员保留该 ID 的用途。
+
+```bash
+curl -fsS "${auth[@]}" -F 'file=@./example.srt' \
+  -F 'request={"language":"japanese","translation":{"provider":"llama_cpp","model":"speed","target":"chinese"}}' "$API/translate"
+```
+
+`translation.model` 可省略，或选管理员已许可且校验通过的 `quality`（Hy-MT3 7B Q4_K_M）、`speed`（Hy-MT3 1.8B Q4_K_M）。本地翻译不接受非空的 tone、scene_threshold、max_batch_size、temperature、top_p、movie_title、names、plot。语言方向、档位或参数不受支持时返回 422，转写附带翻译也会在入队前检查。无自动降档或外部回退。
+
+`effective.local_translation` 保存模型、摘要、线程、运行时及采样参数。看 `progress.translation` 中的 completed_lines、total_lines、restored_lines、retries 和 failed_line。后两项仅在重试或失败时出现。加载、首条、后续推理和导出用时分别记为 startup_seconds、first_line_seconds、warm_seconds 和 export_seconds。失败后重试可复用未过期的有效译文。带 partial 标记的产物仅包含通过校验的条目。
+
+#### 其他供应商的参数
+
 例如上传字幕时只想改成法语，可传 `request={"translation":{"target":"french"}}`。以下是转写附带翻译时覆盖多项默认值的示例，provider、model 需要替换为实际获准的名称。
 
 ```json

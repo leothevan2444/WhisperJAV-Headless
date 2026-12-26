@@ -16,3 +16,4 @@ config/local.yaml
 
 /WhisperJAV_Headless_PRD_v1.0.md
 /compose.override.yaml
+docker/llama-cache/

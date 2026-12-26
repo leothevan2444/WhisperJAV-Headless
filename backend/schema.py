@@ -17,6 +17,7 @@ from pydantic import (
 )
 
 from .catalog import PRESETS
+from .local_models import MODELS, cpu_limit
 
 
 class Strict(BaseModel):
@@ -83,6 +84,7 @@ class Model(Strict):
 
 
 ProviderType = Literal[
+    "llama_cpp",
     "deepseek",
     "openrouter",
     "gemini",
@@ -128,7 +130,16 @@ Temperature = Annotated[float, Field(ge=0, le=2)]
 TopP = Annotated[float, Field(ge=0, le=1)]
 
 
+class LocalOptions(Strict):
+    threads: PositiveInt = Field(default_factory=lambda: min(8, cpu_limit()))
+    idle_seconds: int = Field(300, ge=0, le=86400)
+    startup_timeout_seconds: PositiveInt = 120
+    request_timeout_seconds: PositiveInt = 120
+    cpu_asr_limit: PositiveInt | None = None
+
+
 class ProviderLimits(Strict):
+    local: LocalOptions | None = None
     max_retries: int = Field(3, ge=1, le=10)
     rate_limit: int | None = Field(None, ge=1, le=1000)
 
@@ -144,6 +155,16 @@ class Provider(ProviderLimits):
 
     @model_validator(mode="after")
     def resolve_model(self):
+        if self.type == "llama_cpp":
+            if self.api_key or self.key_env or self.endpoint or self.rate_limit:
+                raise ValueError("内置翻译不接受外部服务配置")
+            if any(k not in MODELS for k in self.models) or (
+                self.default_model and self.default_model not in MODELS
+            ):
+                raise ValueError("内置翻译仅支持 quality 和 speed")
+            self.local = self.local or LocalOptions()
+        elif self.local is not None:
+            raise ValueError("只有内置翻译支持本地运行参数")
         preset = PRESETS[self.type]
         if self.type == "ollama" and not self.endpoint:
             self.endpoint = preset["endpoint"]
@@ -201,6 +222,8 @@ class TranslationConfig(TranslationDefaults):
 
     @model_validator(mode="after")
     def resolve_provider(self):
+        if sum(p.type == "llama_cpp" for p in self.providers.values()) > 1:
+            raise ValueError("仅允许配置一个内置翻译服务")
         if not self.default_provider:
             self.default_provider = next(
                 (k for k, p in self.providers.items() if p.enabled), None
@@ -210,6 +233,12 @@ class TranslationConfig(TranslationDefaults):
             or not self.providers[self.default_provider].enabled
         ):
             raise ValueError("默认翻译服务必须已启用")
+        if (
+            self.default_provider
+            and self.providers[self.default_provider].local
+            and (self.default_source, self.default_target) != ("japanese", "chinese")
+        ):
+            raise ValueError("默认内置翻译需要选择日语到简体中文")
         return self
 
 
@@ -243,7 +272,10 @@ TaskType = Literal["transcribe", "translate"]
 
 class TranslateOptions(Strict):
     provider: str | None = None
-    model: str | None = None
+    model: str | None = Field(
+        None,
+        description="供应商许可模型。内置日中翻译使用 quality 或 speed，省略时沿用默认档位。",
+    )
     target: TargetLanguage | None = None
     movie_title: str | None = Field(None, max_length=512)
     names: str | None = Field(None, max_length=4096)

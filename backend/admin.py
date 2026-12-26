@@ -16,6 +16,7 @@ from pydantic import Field, PositiveInt, SecretStr
 from .auth import require_admin
 from .catalog import PRESETS, list_models
 from .engine import LANG, MODES, SENS, fields, key, usable, validate_option
+from .local_models import MODELS, cpu_limit
 from .schema import (
     Defaults,
     Execution,
@@ -147,7 +148,17 @@ def provider(name, form, old):
         or PRESETS[form.type]["default_model"],
         "请指定默认翻译模型",
     )
+    if form.type == "llama_cpp":
+        require(not form.api_key and not form.rate_limit, "内置翻译不接受密钥和限速")
+        require(
+            all(m in MODELS for m in form.models)
+            and (not form.default_model or form.default_model in MODELS),
+            "内置翻译档位无效",
+        )
+    else:
+        require(form.local is None, "只有内置翻译支持本地运行参数")
     p = Provider(
+        local=form.local,
         type=form.type,
         enabled=form.enabled,
         models=form.models,
@@ -235,6 +246,38 @@ class ServiceSettings:
             t.default_provider = next(
                 (k for k, p in providers.items() if usable(p)), None
             )
+        require(
+            sum(p.type == "llama_cpp" for p in providers.values()) <= 1,
+            "只能配置一个内置服务",
+        )
+        for name, p in providers.items():
+            if p.type != "llama_cpp" or not p.enabled:
+                continue
+            if name == t.default_provider:
+                require(
+                    t.default_source == "japanese" and t.default_target == "chinese",
+                    "默认内置翻译需要选择日语到简体中文",
+                )
+            old = c.translation.providers.get(name)
+            if (
+                not old
+                or not old.enabled
+                or old.type != p.type
+                or old.local.threads != p.local.threads
+            ):
+                require(p.local.threads <= cpu_limit(), "翻译线程超过可用 CPU 数")
+            for m in p.models:
+                if (
+                    not old
+                    or not old.enabled
+                    or old.type != p.type
+                    or m not in old.models
+                    or (p.default_model == m and old.default_model != m)
+                ):
+                    require(
+                        self.rt.engine.local.status(m) == "ready",
+                        f"内置模型 {m} 未通过校验",
+                    )
         tr = TranslationConfig(
             **t.model_dump(exclude={"providers"}), providers=providers
         )
@@ -313,6 +356,13 @@ class ModelQuery(Strict):
 
 @router.post("/translation/models", summary="按需读取供应商模型列表，不修改许可范围")
 async def models(request: Request, body: ModelQuery):
+    if body.type == "llama_cpp":
+        registry = request.app.state.runtime.engine.local
+        await registry.scan(force=True)
+        return dict(
+            models=[k for k in MODELS if registry.status(k) == "ready"],
+            local_translation=registry.describe(),
+        )
     old = request.app.state.runtime.cfg.translation.providers.get(body.provider)
     form = ProviderForm(**body.model_dump(exclude={"provider"}), enabled=False)
     p = provider(body.provider, form, old)

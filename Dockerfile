@@ -1,6 +1,12 @@
+ARG LLAMA_SOURCE=ollama/ollama:0.40.25@sha256:151985a4d3005beb98698707ed1b55f71b891cf339c8af3e8917e63e52694931
+FROM ${LLAMA_SOURCE} AS llama-source
 FROM python:3.13-slim-bookworm AS base
 RUN sed -i s,http:,https:,g /etc/apt/sources.list.d/debian.sources && apt-get update && apt-get install -y --no-install-recommends ffmpeg libgomp1 curl && rm -rf /var/lib/apt/lists/*
 COPY docker/engine.sh /build/
+FROM base AS llama-runtime
+COPY docker/llama.sha256 /build/llama.sha256
+RUN --mount=from=llama-source,source=/usr/lib/ollama,target=/source set -eu; mkdir -p /opt/llama; cd /opt/llama; while read -r digest file; do cp -a "/source/$file" .; done </build/llama.sha256; sha256sum -c /build/llama.sha256; ./llama-server --version
+
 FROM base AS cpu-engine
 RUN sh /build/engine.sh cpu
 FROM base AS cuda-engine
@@ -15,6 +21,7 @@ RUN npm run build
 FROM base AS api
 WORKDIR /app
 COPY requirements.txt .
+COPY --from=llama-runtime /opt/llama /opt/llama
 RUN python -m venv /api && /api/bin/pip install --no-cache-dir -r requirements.txt && mkdir -p /data /cache /models && chown 10001:10001 /data /cache
 ENV PYTHONDONTWRITEBYTECODE=1 TMPDIR=/data HOME=/cache HEADLESS_CONFIG=/app/config/example.yaml
 EXPOSE 8080

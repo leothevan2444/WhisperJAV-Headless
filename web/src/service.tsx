@@ -461,19 +461,26 @@ export function ServiceEditor({
                 items={caps.translation_targets}
                 set={(v) => edit((s) => (s.translation.default_target = v))}
               />
-              <Choice
-                label="翻译风格"
-                value={tr.tone}
-                items={["standard", "contextual", "pornify"]}
-                set={(v) => edit((s) => (s.translation.tone = v))}
-              />
+              {tr.providers[tr.default_provider]?.type !== "llama_cpp" && (
+                <Choice
+                  label="翻译风格"
+                  value={tr.tone}
+                  items={["standard", "contextual", "pornify"]}
+                  set={(v) => edit((s) => (s.translation.tone = v))}
+                />
+              )}
             </div>
-            <TranslationTuning
-              values={tr}
-              change={(key, value) => edit((s) => (s.translation[key] = value))}
-            />
+            {tr.providers[tr.default_provider]?.type !== "llama_cpp" && (
+              <TranslationTuning
+                values={tr}
+                change={(key, value) =>
+                  edit((s) => (s.translation[key] = value))
+                }
+              />
+            )}
             <Providers
               tr={tr}
+              caps={caps}
               presets={caps.translation_presets}
               change={(fn) => edit((s) => fn(s.translation))}
               dirty={!!draft}

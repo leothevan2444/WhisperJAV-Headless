@@ -506,6 +506,17 @@ def test_admin_permissions(client):
     assert client.get(admin, headers=headers).status_code == 403
     assert client.put(admin, json=config, headers=headers).status_code == 403
     assert client.get(API + "/capabilities", headers=headers).status_code == 200
+    assert not client.get(API + "/capabilities", headers=headers).json()[
+        "local_translation"
+    ]
+    assert (
+        client.post(
+            API + "/admin/translation/models",
+            headers=headers,
+            json={"type": "llama_cpp", "provider": "test"},
+        ).status_code
+        == 403
+    )
     assert upload(client, {}, headers=headers).status_code == 202
     assert client.get(API + "/settings", headers=headers).status_code == 404
 
@@ -1008,7 +1019,7 @@ def test_server_owned_defaults(client):
     assert res.status_code == 200 and "internal-secret" not in res.text
     rt.limits["translation"] = 0
     caps = client.get(API + "/capabilities").json()
-    assert len(caps["translation_presets"]) == 9
+    assert len(caps["translation_presets"]) == 10
     model = caps["translation_presets"]["deepseek"]["default_model"]
     assert caps["providers"]["primary"]["models"] == [model]
     assert caps["translation_defaults"]["default_provider"] == "primary"
@@ -1161,7 +1172,7 @@ def test_legacy_translation_destination(client, monkeypatch, changed):
 
     # Simulate a task persisted before 0.5.1.
     def old_ref(provider):
-        raw = provider.model_dump_json(exclude={"default_model"})
+        raw = provider.model_dump_json(exclude={"default_model", "local"})
         return hashlib.sha256(raw.encode()).hexdigest()
 
     with monkeypatch.context() as patch:
@@ -2106,3 +2117,177 @@ def test_sse_progress_and_recovery(live_api):
         assert records[-1] == (final, complete)
         assert all(item["event"] != "task.progress" for _, item in records)
         assert [int(i) for i, _ in records] == list(range(1, int(final) + 1))
+
+
+@pytest.fixture
+def builtin(client, monkeypatch):
+    rt = client.app.state.runtime
+    monkeypatch.setattr(rt.engine.local, "status", lambda k: "ready")
+
+    async def ensure(*args):
+        pass
+
+    async def generate(text):
+        return "你好。"
+
+    monkeypatch.setattr(rt.local, "ensure", ensure)
+    monkeypatch.setattr(rt.local, "generate", generate)
+    form = client.get(admin).json()
+    tr = form["translation"]
+    tr["default_provider"] = "offline"
+    tr["providers"]["offline"] = dict(
+        type="llama_cpp",
+        enabled=True,
+        models=["quality", "speed"],
+        max_retries=1,
+        local=dict(threads=1, cpu_asr_limit=1),
+    )
+    assert client.put(admin, json=form).status_code == 200
+    rt.engine.modules.discard("PySubtrans")
+    return rt
+
+
+def test_builtin_contract(client, builtin):
+    rt = builtin
+    for opts in [
+        {"tone": "standard"},
+        {"target": "english"},
+        {"model": "random"},
+        {"names": "A"},
+        {"temperature": 0},
+    ]:
+        assert translate_file(client, options={"translation": opts}).status_code == 422
+    assert translate_file(client, options={"language": "english"}).status_code == 422
+    assert client.post(
+        API + "/admin/translation/test", json={"provider": "offline"}
+    ).is_success
+    t = wait(client, submit(client, {"translation": {"enabled": True}}))
+    assert (
+        t["status"] == "succeeded"
+        and t["effective"]["local_translation"]["profile"] == "quality"
+    )
+    v = client.post(
+        url + "/" + t["id"] + "/translate", json={"translation": {"model": "speed"}}
+    )
+    assert v.status_code == 202, v.text
+    tr = wait(client, v.json())
+    assert (
+        tr["status"] == "succeeded"
+        and tr["effective"]["local_translation"]["profile"] == "speed"
+    )
+    form = client.get(admin).json()
+    p = form["translation"]["providers"]["offline"]
+    for k, v in [("api_key", "bad"), ("rate_limit", 1), ("models", ["quality", "bad"])]:
+        old = p.get(k)
+        p[k] = v
+        assert client.put(admin, json=form).status_code == 422
+        p[k] = old
+    rt.engine.local.status = lambda k: "missing"
+    assert translate_file(client, options={}).status_code == 422
+    assert "offline" not in client.get(API + "/capabilities").json()["providers"]
+
+
+def test_builtin_checkpoint(client, builtin):
+    rt = builtin
+    called = []
+
+    async def generate(text):
+        called.append(text)
+        return "你好" if text == "One" else "-->"
+
+    rt.local.generate = generate
+    t = wait(client, translate_file(client, options={}).json())
+    assert t["error"] == "translation_incomplete" and t["artifacts"][0]["partial"]
+    assert called == ["One", "Two", "Two"]
+    journal = rt.folder(t) / "local-translation" / "results.jsonl"
+    with journal.open("ab") as f:
+        f.write(b'["broken')
+
+    async def retry(text):
+        assert text == "Two"
+        return "再见"
+
+    rt.local.generate = retry
+    rt.cfg.translation.providers["offline"].default_model = "speed"
+    t = wait(client, client.post(url + "/" + t["id"] + "/retry").json())
+    assert (
+        t["status"] == "succeeded"
+        and t["progress"]["translation"]["restored_lines"] == 1
+    )
+    assert t["effective"]["local_translation"]["profile"] == "quality"
+    assert not journal.exists()
+
+
+def test_builtin_queue(client, builtin):
+    import asyncio
+
+    rt = builtin
+    rt.limits["translation"] = 2
+
+    async def hang(text):
+        await asyncio.sleep(30)
+
+    rt.local.generate = hang
+    tasks = [translate_file(client, options={}).json() for i in range(2)]
+    wait(client, tasks[0], ("running",))
+    assert (
+        client.post(
+            API + "/admin/translation/test", json={"provider": "offline"}
+        ).status_code
+        == 409
+    )
+    assert client.get(url + "/" + tasks[1]["id"]).json()["status"] == "queued"
+    rt.cfg.translation.providers["offline"].models = ["speed"]
+    client.post(url + "/" + tasks[0]["id"] + "/cancel")
+    assert wait(client, tasks[0])["status"] == "canceled"
+    assert wait(client, tasks[1])["error"] == "translation_config_changed"
+    assert not (rt.folder(tasks[0]) / "local-translation").exists()
+
+
+def test_builtin_cpu_budget(client, builtin):
+    import asyncio
+
+    rt = builtin
+    rt.mode = "paused"
+    rt.limits.update(cpu=3, translation=2)
+
+    async def hold(*args):
+        await asyncio.sleep(30)
+
+    rt.local.generate = hold
+    rt.recognize = hold
+    asrs = [submit(client) for _ in range(3)]
+    local = translate_file(client, options={}).json()
+    rt.mode = "normal"
+    wait(client, local, ("running",))
+    assert sum(slot == "cpu" for _, slot, _ in rt.active.values()) == 1
+    client.post(url + "/" + local["id"] + "/cancel")
+    wait(client, asrs[-1], ("running",))
+    assert sum(slot == "cpu" for _, slot, _ in rt.active.values()) == 3
+    for t in asrs:
+        client.post(url + "/" + t["id"] + "/cancel")
+
+
+def test_builtin_expired_checkpoint(client, builtin):
+    rt = builtin
+
+    async def generate(text):
+        return "译文" if text == "One" else ""
+
+    rt.local.generate = generate
+    t = wait(client, translate_file(client, options={}).json())
+    assert t["status"] == "failed"
+    directory = rt.folder(t) / "local-translation"
+    assert directory.is_dir()
+    rt.cfg.retention.failed_temp_hours = 0
+    rt.sweep()
+    assert not directory.exists()
+
+    async def valid(text):
+        return "译文"
+
+    rt.local.generate = valid
+    t = wait(client, client.post(url + "/" + t["id"] + "/retry").json())
+    assert t["status"] == "succeeded"
+    assert t["progress"]["translation"]["restored_lines"] == 0
+    assert "local_fresh_start" in t["warnings"]

@@ -5,6 +5,7 @@ import shutil
 import subprocess
 
 from .catalog import PRESETS
+from .local_models import Registry, cpu_limit, snapshot
 from .schema import LANGUAGE_CODES, SOURCES, TARGETS, require
 
 VERSION = "1.10.3"
@@ -106,7 +107,7 @@ def provider_ref(p):
 def config_ref(p):
     # ASR model registrations and pre-0.5.1 translations used this full hash.
     return hashlib.sha256(
-        p.model_dump_json(exclude={"default_model"}).encode()
+        p.model_dump_json(exclude={"default_model", "local"}).encode()
     ).hexdigest()
 
 
@@ -119,6 +120,8 @@ def key(p):
 def usable(p):
     if not p.enabled or (p.key_env and not key(p)):
         return False
+    if p.type == "llama_cpp":
+        return True
     if p.type in ["custom", "ollama"]:
         return bool(p.endpoint and p.endpoint.startswith(("http://", "https://")))
     return bool(key(p)) and not p.endpoint
@@ -132,6 +135,7 @@ class Engine:
         self.devices = ["cpu"]
         self.modules = set()
         self.root = c.storage.models_dir.resolve()
+        self.local = Registry(self.root)
         self.refresh()
 
     def refresh(self):
@@ -238,8 +242,21 @@ print(json.dumps([torch.cuda.is_available(),[x for x in ['whisperjav','faster_wh
         providers = {
             k: dict(type=p.type, models=p.models, default_model=p.default_model)
             for k, p in tr.providers.items()
-            if usable(p) and "PySubtrans" in self.modules
+            if p.type != "llama_cpp" and usable(p) and "PySubtrans" in self.modules
         }
+        for name, p in tr.providers.items():
+            if p.type == "llama_cpp" and usable(p):
+                ready = [k for k in p.models if self.local.status(k) == "ready"]
+                if ready and p.local.threads <= cpu_limit():
+                    providers[name] = dict(
+                        type=p.type,
+                        models=ready,
+                        default_model=p.default_model
+                        if p.default_model in ready
+                        else None,
+                        languages={"japanese": ["chinese"]},
+                        parameters=["model", "target"],
+                    )
         return dict(
             version=VERSION,
             devices=self.devices,
@@ -247,6 +264,8 @@ print(json.dumps([torch.cuda.is_available(),[x for x in ['whisperjav','faster_wh
             pipelines=pipes,
             providers=providers,
             translation_presets=PRESETS,
+            local_translation=self.local.describe(),
+            local_cpu_limit=cpu_limit(),
             translation_sources=SOURCES,
             translation_targets=TARGETS,
             translation_defaults=tr.model_dump(exclude={"providers"}),
@@ -382,19 +401,53 @@ print(json.dumps([torch.cuda.is_available(),[x for x in ['whisperjav','faster_wh
             options=e,
             threads=c.execution.cpu_threads_per_task,
             provider_ref=ref,
+            **(self.local_effective(q.translation) if ref else {}),
+        )
+
+    def local_effective(self, t):
+        p = self.cfg.translation.providers[t.provider]
+        return (
+            dict(local_translation=snapshot(t.model, p.local.threads))
+            if p.type == "llama_cpp"
+            else {}
         )
 
     def translation_options(self, t, lang):
         c = self.cfg.translation
         t.target = t.target or c.default_target
         require(lang in SOURCES and lang != t.target, "字幕源语言与目标语言必须不同")
+        t.provider = t.provider or c.default_provider
+        p = c.providers.get(t.provider)
+        if p and p.type == "llama_cpp":
+            require(usable(p), "内置翻译未启用")
+            require(
+                lang == "japanese" and t.target == "chinese",
+                "内置翻译仅支持日语到简体中文",
+            )
+            for name in (
+                "tone",
+                "scene_threshold",
+                "max_batch_size",
+                "temperature",
+                "top_p",
+                "names",
+                "movie_title",
+                "plot",
+            ):
+                require(getattr(t, name) is None, f"内置翻译不支持 {name}")
+            t.model = t.model or p.default_model
+            require(t.model in p.models, "翻译档位未许可")
+            require(p.local.threads <= cpu_limit(), "翻译线程超过可用 CPU 数")
+            require(
+                self.local.status(t.model) == "ready",
+                f"内置翻译模型 {t.model} 不可用，请检查挂载和校验状态",
+            )
+            return provider_ref(p)
         for field in ("scene_threshold", "max_batch_size", "temperature", "top_p"):
             if getattr(t, field) is None:
                 setattr(t, field, getattr(c, field))
-        t.provider = t.provider or c.default_provider
         require(t.provider, "请先在服务设置中启用翻译服务")
         t.tone = t.tone or c.tone
-        p = c.providers.get(t.provider)
         require(
             p and usable(p) and "PySubtrans" in self.modules,
             "翻译未启用或配置不可用",
@@ -409,6 +462,7 @@ print(json.dumps([torch.cuda.is_available(),[x for x in ['whisperjav','faster_wh
         return dict(
             language=lang,
             provider_ref=self.translation_options(q.translation, lang),
+            **self.local_effective(q.translation),
             threads=self.cfg.execution.cpu_threads_per_task,
         )
 

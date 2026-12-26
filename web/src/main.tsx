@@ -52,6 +52,17 @@ const labels: Dict = {
   empty: "没有有效字幕",
   suspect: "覆盖偏低，请复核",
   translation_incomplete: "部分字幕未翻译",
+  local_engine_unavailable: "本地推理启动失败，请检查引擎与内存",
+  local_model_missing: "内置模型未挂载",
+  local_model_invalid: "内置模型待校验或校验失败",
+  local_checkpoint_invalid: "翻译断点不匹配，请重新提交",
+  local_disk_full: "磁盘可用空间不足",
+  local_input_too_long: "字幕条目超过模型上下文",
+  invalid_output: "字幕格式或时间轴校验失败，请核对输入和产物",
+  local_fresh_start: "无可用断点，已从头翻译",
+  local_kana: "译文仍含假名，请复核",
+  local_length: "部分译文长度异常，请复核",
+  local_repeat: "部分译文重复，请复核",
   translation_failed: "翻译失败，请检查供应商配置",
   input_missing: "上传文件已清理或不可用，请重新提交",
   engine_failed: "引擎执行失败",
@@ -112,7 +123,9 @@ function Select({
   options,
   change,
   blank,
+  display = text,
 }: {
+  display?: (v: string) => string;
   title: string;
   value: string;
   options: string[];
@@ -126,7 +139,7 @@ function Select({
         {blank && <option value="">{blank}</option>}
         {options.map((v) => (
           <option key={v} value={v}>
-            {text(v)}
+            {display(v)}
           </option>
         ))}
       </select>
@@ -171,7 +184,12 @@ function Submit({
       !!dropped?.[0]?.name.match(/\.(vtt|srt)$/i),
   );
   const [mode, modeSet] = useState(eff?.pipeline ?? settings.defaults.pipeline),
-    [lang, setLang] = useState(eff?.language ?? settings.defaults.language),
+    [lang, setLang] = useState(
+      eff?.language ??
+        (subtitle
+          ? settings.translation.default_source
+          : settings.defaults.language),
+    ),
     [model, setModel] = useState(eff?.model ?? ""),
     [device, setDevice] = useState(eff?.device ?? settings.execution.device),
     [fmt, setFmt] = useState(
@@ -225,7 +243,14 @@ function Submit({
       ? "english"
       : source.effective.language
     : lang;
-  const targetLang = target === sourceLang ? "" : target;
+  const builtin = caps.providers[provider]?.type === "llama_cpp";
+  const profileLabel = (key: string) =>
+    builtin && caps.local_translation[key]
+      ? caps.local_translation[key].label +
+        " · " +
+        caps.local_translation[key].model_id
+      : key;
+  const targetLang = builtin ? "chinese" : target === sourceLang ? "" : target;
   async function send(ev: React.FormEvent<HTMLFormElement>) {
     ev.preventDefault();
     setBusy(true);
@@ -260,14 +285,16 @@ function Submit({
     if (translating) {
       const tr: Dict = {};
       if (!subtitle) tr.enabled = true;
-      if (provider !== t.default_provider) tr.provider = provider;
+      if (builtin || provider !== t.default_provider) tr.provider = provider;
       if (tm) tr.model = tm;
       if (targetLang !== t.default_target) tr.target = targetLang;
-      if (tone !== t.tone) tr.tone = tone;
-      for (const [k, v] of Object.entries(tuning))
-        if (v !== undefined && v !== t[k]) tr[k] = v;
-      for (const k of ["movie_title", "names", "plot"])
-        if (f.get(k)) tr[k] = f.get(k);
+      if (!builtin) {
+        if (tone !== t.tone) tr.tone = tone;
+        for (const [k, v] of Object.entries(tuning))
+          if (v !== undefined && v !== t[k]) tr[k] = v;
+        for (const k of ["movie_title", "names", "plot"])
+          if (f.get(k)) tr[k] = f.get(k);
+      }
       if (Object.keys(tr).length) opts.translation = tr;
     }
     const output: Dict = {};
@@ -511,7 +538,11 @@ function Submit({
         {translating && (
           <>
             <p className="warn">
-              原文字幕及填写的上下文将发送至所选翻译服务。
+              {builtin
+                ? sourceLang === "japanese"
+                  ? "本机 CPU 翻译 · 日语 → 简体中文"
+                  : "内置翻译仅支持日语，请修改源语言或选择其他翻译服务。"
+                : "原文字幕及填写的上下文将发送至所选翻译服务。"}
               {!Object.keys(caps.providers).length &&
                 "管理员尚未启用可用的翻译服务。"}
             </p>
@@ -524,7 +555,8 @@ function Submit({
               <summary>
                 自定义翻译参数 · {text(sourceLang)} →{" "}
                 {text(targetLang) || "请选择"} · {provider || "未配置"} ·{" "}
-                {tm || caps.providers[provider]?.default_model} · {text(tone)}
+                {profileLabel(tm || caps.providers[provider]?.default_model)}{" "}
+                {!builtin && text(tone)}
               </summary>
               <div className="grid">
                 {subtitle && !source && (
@@ -537,9 +569,13 @@ function Submit({
                 )}
                 <Select
                   title="目标语言"
-                  options={caps.translation_targets.filter(
-                    (v: string) => v !== sourceLang,
-                  )}
+                  options={
+                    builtin
+                      ? ["chinese"]
+                      : caps.translation_targets.filter(
+                          (v: string) => v !== sourceLang,
+                        )
+                  }
                   value={targetLang}
                   change={setTarget}
                   blank="请选择不同的目标语言"
@@ -556,59 +592,68 @@ function Submit({
                 />
                 <Select
                   title="翻译模型"
+                  display={profileLabel}
                   value={tm}
                   options={caps.providers[provider]?.models || []}
                   blank={
                     "默认 · " +
-                    (caps.providers[provider]?.default_model ?? "无")
+                    profileLabel(
+                      caps.providers[provider]?.default_model ?? "无",
+                    )
                   }
                   change={setTm}
                 />
-                <Select
-                  title="风格"
-                  value={tone}
-                  options={["standard", "contextual", "pornify"]}
-                  change={setTone}
-                />
+                {!builtin && (
+                  <Select
+                    title="风格"
+                    value={tone}
+                    options={["standard", "contextual", "pornify"]}
+                    change={setTone}
+                  />
+                )}
               </div>
             </details>
-            <details className="film-context">
-              <summary>上下文信息（可选）</summary>
-              <p>仅用于当前任务，随任务记录保存。</p>
-              <label>
-                影片标题
-                <input
-                  name="movie_title"
-                  defaultValue={tr0?.movie_title ?? ""}
-                  maxLength={512}
+            {!builtin && (
+              <>
+                <details className="film-context">
+                  <summary>上下文信息（可选）</summary>
+                  <p>仅用于当前任务，随任务记录保存。</p>
+                  <label>
+                    影片标题
+                    <input
+                      name="movie_title"
+                      defaultValue={tr0?.movie_title ?? ""}
+                      maxLength={512}
+                    />
+                  </label>
+                  <label>
+                    人物名称
+                    <textarea
+                      name="names"
+                      defaultValue={tr0?.names ?? ""}
+                      rows={2}
+                      maxLength={4096}
+                    />
+                  </label>
+                  <label>
+                    剧情简介
+                    <textarea
+                      name="plot"
+                      defaultValue={tr0?.plot ?? ""}
+                      rows={3}
+                      maxLength={8192}
+                    />
+                  </label>
+                </details>
+                <TranslationTuning
+                  values={tuning}
+                  defaults={settings.translation}
+                  change={(key, value) =>
+                    setTuning({ ...tuning, [key]: value ?? undefined })
+                  }
                 />
-              </label>
-              <label>
-                人物名称
-                <textarea
-                  name="names"
-                  defaultValue={tr0?.names ?? ""}
-                  rows={2}
-                  maxLength={4096}
-                />
-              </label>
-              <label>
-                剧情简介
-                <textarea
-                  name="plot"
-                  defaultValue={tr0?.plot ?? ""}
-                  rows={3}
-                  maxLength={8192}
-                />
-              </label>
-            </details>
-            <TranslationTuning
-              values={tuning}
-              defaults={settings.translation}
-              change={(key, value) =>
-                setTuning({ ...tuning, [key]: value ?? undefined })
-              }
-            />
+              </>
+            )}
           </>
         )}
         <details>
@@ -706,7 +751,12 @@ function Submit({
         disabled={
           busy ||
           (!subtitle && (!pipe.available || !models.length)) ||
-          (translating && (!targetLang || !caps.providers[provider]))
+          (translating &&
+            (!targetLang ||
+              !caps.providers[provider] ||
+              (builtin &&
+                (sourceLang !== "japanese" ||
+                  !(tm || caps.providers[provider].default_model)))))
         }
       >
         {busy
@@ -1156,6 +1206,17 @@ function Info({
             引擎: e.pipeline + " / " + e.model,
             设备: e.device + " · " + e.threads + " 线程",
           }),
+          ...(e.local_translation && {
+            内置模型:
+              e.local_translation.model_id +
+              " · " +
+              e.local_translation.threads +
+              " 线程",
+            恢复条数: t.progress.translation?.restored_lines ?? 0,
+            ...(t.progress.translation?.failed_line && {
+              失败条目: t.progress.translation.failed_line,
+            }),
+          }),
           ...(q.translation.provider && {
             翻译服务: q.translation.provider + " / " + q.translation.model,
           }),
@@ -1404,6 +1465,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
         if (
           !status ||
           s.ready !== status.ready ||
+          s.local_revision !== status.local_revision ||
           s.hooks_revision !== status.hooks_revision ||
           s.settings_revision !== status.settings_revision ||
           s.tag_revision !== status.tag_revision ||
@@ -1461,6 +1523,7 @@ function Workspace({ access }: { access: ReturnType<typeof useAccess> }) {
         if (!live) return;
         const key = [
           s.headless_version,
+          s.local_revision,
           s.settings_revision,
           s.hooks_revision,
           s.ready,

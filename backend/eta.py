@@ -41,6 +41,10 @@ def signature(t, translate):
             tr.get("provider"),
             tr.get("model"),
             tr.get("target"),
+            tuple(
+                e.get("local_translation", {}).get(k)
+                for k in ("model_sha256", "threads", "runtime_build", "prompt_version")
+            ),
             e.get("language"),
         )
     return tuple(
@@ -99,6 +103,7 @@ def forecast(t, history, translate, parallel, translation_parallel):
     p = t["progress"]
     media = t["effective"].get("media_seconds")
     asr, density, translation, tails = [], [], [], []
+    startups = []
     scene_cost, scene_density = [], []
     ratios = []
     for old, durations in history:
@@ -151,9 +156,17 @@ def forecast(t, history, translate, parallel, translation_parallel):
         ):
             count = tr.get("peak_parallel")
             tail = durations.get("finalizing", 0)
-            translation.append(
-                (count, (durations["translating"] + tail) / tr["total_lines"])
-            )
+            lines = tr["total_lines"] - tr.get("restored_lines", 0)
+            if lines:
+                translation.append(
+                    (
+                        count,
+                        (durations["translating"] - tr.get("startup_seconds", 0) + tail)
+                        / lines,
+                    )
+                )
+                if tr.get("startup_seconds"):
+                    startups.append((count, tr["startup_seconds"]))
             if translate:
                 tails.append((count, tail))
     result = Forecast(tail=typical(tails, parallel) or 0)
@@ -163,7 +176,9 @@ def forecast(t, history, translate, parallel, translation_parallel):
     rate = typical(translation, translation_parallel)
     if translate:
         if rate:
-            result.phase = rate * p["translation"]["total_lines"]
+            result.phase = (typical(startups, translation_parallel) or 0) + rate * p[
+                "translation"
+            ]["total_lines"]
     else:
         result.scene_cost = typical(scene_cost, parallel)
         cost = typical(asr, parallel)

@@ -23,9 +23,8 @@ with tempfile.TemporaryDirectory() as tmp:
         (root / "models" / "ja" / f).touch()
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
-    server = uvicorn.Server(
-        uvicorn.Config(create_app(cfg, Fake(cfg)), log_level="warning")
-    )
+    app = create_app(cfg, Fake(cfg))
+    server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
     thread = threading.Thread(
         target=server.run, kwargs={"sockets": [sock]}, daemon=True
     )
@@ -168,7 +167,16 @@ with tempfile.TemporaryDirectory() as tmp:
             page.get_by_label("默认目标语言").select_option("french")
             page.locator(".editor .tuning summary").click()
             page.get_by_label("每批最多字幕数", exact=True).fill("21")
-            expect(page.locator("details[data-provider]")).to_have_count(9)
+            expect(page.locator("details[data-provider]")).to_have_count(10)
+            builtin = page.locator("details[data-provider=llama_cpp]")
+            builtin.locator("> summary").click()
+            expect(builtin).to_contain_text("Hy-MT3-7B-Q4_K_M")
+            expect(builtin).to_contain_text("Hy-MT3-1.8B-Q4_K_M")
+            expect(builtin.get_by_label("供应商密钥")).to_have_count(0)
+            expect(builtin.get_by_label("翻译线程")).to_be_visible()
+            builtin.get_by_text("重新扫描").click()
+            expect(builtin.get_by_text("测试本地翻译")).to_be_disabled()
+            builtin.locator("> summary").click()
             deep = page.locator("details[data-provider=deepseek]")
             deep.locator("> summary").click()
             deep.get_by_label("启用此服务").check()
@@ -543,6 +551,49 @@ with tempfile.TemporaryDirectory() as tmp:
                 "峰值内存", timeout=10000
             )
             expect(page.locator(".resourceDetail")).to_contain_text("累计 CPU 秒")
+            rt = app.state.runtime
+            rt.engine.local.status = lambda k: "ready"
+
+            async def mock_load(*args):
+                pass
+
+            async def mock_generate(text):
+                return "早上好"
+
+            rt.local.ensure = mock_load
+            rt.local.generate = mock_generate
+            page.reload()
+            click("服务设置")
+            click("服务配置")
+            click("字幕翻译")
+            page.get_by_label("默认目标语言").select_option("chinese")
+            builtin.locator("> summary").click()
+            builtin.get_by_label("启用此服务").check()
+            builtin.get_by_label("默认档位").select_option("speed")
+            page.get_by_label("默认翻译服务").select_option("llama_cpp")
+            save.click()
+            expect(saved).to_be_visible()
+            builtin.get_by_text("测试本地翻译").click()
+            expect(page.get_by_text("llama_cpp 测试成功 · speed")).to_be_visible()
+            page.keyboard.press("Escape")
+            page.locator("nav").get_by_text("提交任务").click()
+            click("字幕翻译")
+            page.get_by_text("自定义翻译参数", exact=False).click()
+            expect(page.get_by_label("翻译模型")).to_contain_text("速度优先")
+            expect(page.locator(".film-context")).to_have_count(0)
+            page.get_by_label("翻译模型").select_option("quality")
+            page.get_by_label("字幕文件", exact=True).set_input_files(
+                {
+                    "name": "synthetic.srt",
+                    "mimeType": "text/plain",
+                    "buffer": "1\n00:00:01,000 --> 00:00:03,000\nおはよう".encode(),
+                }
+            )
+            click("加入队列")
+            page.locator("tbody tr[aria-selected=true] .badge.succeeded").wait_for()
+            expect(
+                page.get_by_text("Hy-MT3-7B-Q4_K_M", exact=False).first
+            ).to_be_visible()
             browser.close()
     finally:
         server.should_exit = True

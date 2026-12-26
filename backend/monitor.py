@@ -7,7 +7,7 @@ import time
 from collections import defaultdict
 from statistics import mean
 
-from .sampling import Reader
+from .sampling import Reader, processes
 
 MEASURES = (
     "cpu_cores",
@@ -122,8 +122,10 @@ class Monitor:
         self.wake = asyncio.Event()
         self.last_flush = self.last_sweep = 0
 
-    def attach(self, pid, t):
+    def attach(self, pid, t, reused=False):
         self.workers[pid] = Worker(t)
+        if reused:
+            self.workers[pid].previous = processes([pid])[pid]
         self.wake.set()
 
     def detach(self, pid):

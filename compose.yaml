@@ -3,6 +3,8 @@ services:
     image: whisperjav-headless:${TARGET:-cpu}
     build:
       context: .
+      args:
+        LLAMA_SOURCE: ${LLAMA_SOURCE:-ollama/ollama:0.40.25@sha256:151985a4d3005beb98698707ed1b55f71b891cf339c8af3e8917e63e52694931}
       target: ${TARGET:-cpu}
     init: true
     restart: unless-stopped

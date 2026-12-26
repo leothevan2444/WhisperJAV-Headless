@@ -116,6 +116,7 @@ def create_app(cfg=None, engine=None):
         rt.recover()
         app.state.runtime = rt
         app.state.access = auth.Access(rt.db, rt.root / "database" / "access.secret")
+        scan = asyncio.create_task(rt.engine.local.watch())
         loop = asyncio.create_task(rt.loop())
         measurements = asyncio.create_task(rt.measure_legacy())
         sampling = asyncio.create_task(rt.monitor.loop())
@@ -140,12 +141,14 @@ def create_app(cfg=None, engine=None):
             loop.cancel()
             with suppress(asyncio.CancelledError):
                 await loop
+            scan.cancel()
+            await asyncio.gather(scan, return_exceptions=True)
             await rt.stop()
 
     rt = None
     app = FastAPI(
         title="WhisperJAV Headless",
-        version="0.13.0",
+        version="0.14.0",
         lifespan=lifetime,
         docs_url=None,
         redoc_url=None,
@@ -217,6 +220,7 @@ def create_app(cfg=None, engine=None):
             disk=rt.disk(),
             drained=not rt.active
             and not any(counts.get(k) for k in ("running", "queued", "canceling")),
+            local_revision=rt.engine.local.revision_id(),
             hooks_revision=rt.hooks_revision,
             tag_revision=str(rt.db.tag_revision),
             settings_revision=app.state.settings.revision,
@@ -230,8 +234,19 @@ def create_app(cfg=None, engine=None):
         )
 
     @app.get(API + "/capabilities")
-    async def caps():
-        return rt.engine.capabilities() | dict(
+    async def caps(request: Request):
+        result = rt.engine.capabilities()
+        if app.state.access.record and "authorization" in request.headers:
+            allowed = {
+                m
+                for p in result["providers"].values()
+                if p["type"] == "llama_cpp"
+                for m in p["models"]
+            }
+            result["local_translation"] = {
+                k: v for k, v in result["local_translation"].items() if k in allowed
+            }
+        return result | dict(
             max_upload_mb=c.storage.max_upload_mb,
             webhooks=webhooks.targets(rt.db),
             audio_extensions=sorted(AUDIO),

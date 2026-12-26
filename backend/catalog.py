@@ -13,6 +13,14 @@ PRESETS = {
 }
 
 
+PRESETS["llama_cpp"] = dict(
+    label="内置本地翻译",
+    models=["quality", "speed"],
+    default_model="quality",
+    endpoint=None,
+)
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None

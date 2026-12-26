@@ -118,6 +118,7 @@ class Reporter:
     def __init__(self, db, t, path, token, forecast=None):
         self.forecast = forecast or Forecast()
         self.pace = Pace()
+        self.offset = 0
         self.db, self.t, self.path, self.token = db, t, path, token
         self.times = None
         self.start = time.monotonic() if token else None
@@ -145,7 +146,7 @@ class Reporter:
         key = "translation" if stage == "translating" else "transcription"
         # Reserve 100 for verified output. The last batch can still fail validation.
         p[key]["percent"] = min(99.9, int(1000 * done / total) / 10)
-        live = self.pace.remaining(seconds, done, total)
+        live = self.pace.remaining(seconds, done - self.offset, total - self.offset)
         if live is not None:
             raw = live
             live = max(1, round(raw * self.forecast.correction))
