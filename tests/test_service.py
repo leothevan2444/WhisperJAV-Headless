@@ -2228,19 +2228,23 @@ def test_builtin_queue(client, builtin):
         await asyncio.sleep(30)
 
     rt.local.generate = hang
-    tasks = [translate_file(client, options={}).json() for i in range(2)]
+    tasks = [translate_file(client, options={}).json() for i in range(3)]
     wait(client, tasks[0], ("running",))
+    wait(client, tasks[1], ("running",))
     assert (
         client.post(
             API + "/admin/translation/test", json={"provider": "offline"}
         ).status_code
         == 409
     )
-    assert client.get(url + "/" + tasks[1]["id"]).json()["status"] == "queued"
+    assert client.get(url + "/" + tasks[2]["id"]).json()["status"] == "queued"
     rt.cfg.translation.providers["offline"].models = ["speed"]
     client.post(url + "/" + tasks[0]["id"] + "/cancel")
     assert wait(client, tasks[0])["status"] == "canceled"
-    assert wait(client, tasks[1])["error"] == "translation_config_changed"
+    assert wait(client, tasks[2])["error"] == "translation_config_changed"
+    assert client.get(url + "/" + tasks[1]["id"]).json()["status"] == "running"
+    client.post(url + "/" + tasks[1]["id"] + "/cancel")
+    wait(client, tasks[1], ("canceled",))
     assert not (rt.folder(tasks[0]) / "local-translation").exists()
 
 
@@ -2291,3 +2295,165 @@ def test_builtin_expired_checkpoint(client, builtin):
     assert t["status"] == "succeeded"
     assert t["progress"]["translation"]["restored_lines"] == 0
     assert "local_fresh_start" in t["warnings"]
+
+
+def test_local_timeout_settings(client):
+    form = client.get(admin).json()
+    x = form["execution"]
+    assert x["translation_timeout_seconds"] == 14400
+    assert x["local_translation_stall_seconds"] == 300
+    x["local_translation_stall_seconds"] = 0
+    assert client.put(admin, json=form).status_code == 422
+    del x["local_translation_stall_seconds"]
+    x["translation_timeout_seconds"] = 3600
+    result = client.put(admin, json=form).json()["execution"]
+    assert result["translation_timeout_seconds"] == 3600
+    assert result["local_translation_stall_seconds"] == 300
+
+
+def test_local_progress_resets_stall_timer(client, builtin):
+    import asyncio
+
+    builtin.cfg.execution.local_translation_stall_seconds = 1
+
+    async def steady(text):
+        await asyncio.sleep(0.60)
+        return "・有进展ー"
+
+    builtin.local.generate = steady
+    t = wait(client, translate_file(client, options={}).json())
+    assert t["status"] == "succeeded"
+    assert t["progress"]["translation"]["kana_lines"] == 0
+    assert not t["warnings"]
+
+
+def test_local_stall_across_retries_and_resume(client, builtin):
+    import asyncio
+
+    rt = builtin
+    rt.cfg.execution.local_translation_stall_seconds = 1
+
+    async def stuck(text):
+        if text == "One":
+            return "第一句"
+        await asyncio.sleep(0.65)
+        raise ValueError("bad output")
+
+    rt.local.generate = stuck
+    t = wait(client, translate_file(client, options={}).json())
+    assert t["error"] == "local_translation_stalled" and t["artifacts"][0]["partial"]
+    part = t["progress"]["translation"]
+    assert (
+        part["failed_line"] == 2
+        and part["completed_lines"] == 1
+        and part["retries"] == 1
+    )
+
+    async def valid(text):
+        assert text == "Two"
+        return "第二句"
+
+    rt.local.generate = valid
+    t = wait(client, client.post(url + "/" + t["id"] + "/retry").json())
+    assert (
+        t["status"] == "succeeded"
+        and t["progress"]["translation"]["restored_lines"] == 1
+    )
+
+
+def test_local_total_timeout_still_applies(client, builtin):
+    import asyncio
+
+    builtin.cfg.execution.translation_timeout_seconds = 1
+
+    async def slow(text):
+        await asyncio.sleep(3)
+        return "稍等"
+
+    builtin.local.generate = slow
+    t = wait(client, translate_file(client, options={}).json())
+    assert t["error"] == "timeout"
+
+
+def test_local_stall_includes_model_loading(client, builtin):
+    import asyncio
+
+    async def loading(*args):
+        await asyncio.sleep(3)
+
+    builtin.cfg.execution.local_translation_stall_seconds = 1
+    builtin.local.ensure = loading
+    t = wait(client, translate_file(client, options={}).json())
+    assert t["error"] == "local_translation_stalled"
+    assert not t["artifacts"]
+    assert t["progress"]["translation"]["failed_line"] == 1
+
+
+def test_local_model_switch_respects_queue_order(client, builtin):
+    import asyncio
+
+    rt = builtin
+    rt.mode = "paused"
+    rt.limits["translation"] = 2
+
+    async def hang(text):
+        await asyncio.sleep(30)
+
+    rt.local.generate = hang
+    first, other, last = [
+        translate_file(client, options={"translation": {"model": m}}).json()
+        for m in ["quality", "speed", "quality"]
+    ]
+    rt.mode = "normal"
+    for task, blocked in [(first, [other, last]), (other, [last]), (last, [])]:
+        wait(client, task, ("running",))
+        for q in blocked:
+            assert client.get(url + "/" + q["id"]).json()["status"] == "queued"
+        client.post(url + "/" + task["id"] + "/cancel")
+        wait(client, task, ("canceled",))
+
+
+def test_local_resize_waits_for_running_jobs(client, builtin):
+    import asyncio
+
+    rt = builtin
+    rt.limits["translation"] = 1
+
+    async def hang(text):
+        await asyncio.sleep(30)
+
+    rt.local.generate = hang
+    first = translate_file(client, options={}).json()
+    wait(client, first, ("running",))
+    rt.limits["translation"] = 2
+    next_jobs = [translate_file(client, options={}).json() for _ in range(2)]
+    time.sleep(0.35)
+    assert len(rt.active) == 1
+    client.post(url + "/" + first["id"] + "/cancel")
+    for t in next_jobs:
+        wait(client, t, ("running",))
+    assert rt.local.slots == 2
+    for t in next_jobs:
+        client.post(url + "/" + t["id"] + "/cancel")
+
+
+def test_shared_translation_process_is_counted_once():
+    from types import SimpleNamespace
+
+    from backend.monitor import Monitor
+
+    m = Monitor(None, SimpleNamespace())
+    a, b = [dict(id=i, attempt=1, stage="translating") for i in ("one", "two")]
+    m.attach(123, a)
+    m.share(123, b)
+    w = m.workers[123]
+    w.last = 0
+    w.measure(2, {1: (6, 200, 40, 8)}, "translating", m.records)
+    assert [row["cpu_seconds"] for row in m.records.values()] == [3, 3]
+    assert sum(row["peak_rss"] for row in m.records.values()) == 200
+    m.detach(123, a)
+    w.measure(4, {1: (10, 200, 60, 16)}, "translating", m.records)
+    assert sum(row["cpu_seconds"] for row in m.records.values()) == 10
+    assert sum(row["read_bytes"] for row in m.records.values()) == 60
+    m.detach(123, b)
+    assert not m.workers

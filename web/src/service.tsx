@@ -236,8 +236,9 @@ export function ServiceEditor({
               />
             </div>
             <p>
-              降低并发不会中断正在运行的任务。线程数仅对新任务生效。中断恢复 0
-              表示关闭，最多 10 次，重新翻译可能重复计费。
+              翻译最大并发由本地和外部服务共用。内置模型每路保留 4096
+              个上下文令牌，增加并发会占用更多内存。调整槽位后，当前本地任务结束再重新加载模型。降低并发不会中断正在运行的任务。线程数仅对新任务生效。中断恢复
+              0 表示关闭，最多 10 次，重新翻译可能重复计费。
             </p>
             <h2>事件订阅（SSE）</h2>
             <div className="grid">
@@ -271,10 +272,14 @@ export function ServiceEditor({
             <div className="grid">
               {numbers("execution", {
                 task_timeout_seconds: "识别超时",
-                translation_timeout_seconds: "翻译超时",
+                translation_timeout_seconds: "翻译总超时",
+                local_translation_stall_seconds: "本地翻译无进展超时",
                 cancel_timeout_seconds: "取消等待",
               })}
             </div>
+            <p>
+              翻译总超时限制每次翻译的总时长。本地翻译每完成一条字幕就重置无进展计时，加载模型和重试均计入。新设置从下一次执行生效。
+            </p>
             <h2>保留期限</h2>
             <div className="grid">
               {numbers("retention", {

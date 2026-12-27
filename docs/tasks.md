@@ -139,6 +139,10 @@ curl -fsS "${auth[@]}" -F 'file=@./example.srt' \
 
 `effective.local_translation` 保存模型、摘要、线程、运行时及采样参数。看 `progress.translation` 中的 completed_lines、total_lines、restored_lines、retries 和 failed_line。后两项仅在重试或失败时出现。加载、首条、后续推理和导出用时分别记为 startup_seconds、first_line_seconds、warm_seconds 和 export_seconds。失败后重试可复用未过期的有效译文。带 partial 标记的产物仅包含通过校验的条目。
 
+从 v0.15.0 起，内置翻译按服务器的 `limits.translation` 与其他供应商共用配额。同模型且推理参数一致的任务可并行，单任务不分片。切换配置期间可能有空闲名额。任务无需提交并发参数。
+
+本地翻译的 `local_translation_stalled` 表示同一条字幕在无进展时限内未完成，`progress.translation.failed_line` 给出条目位置。总时限用尽仍返回 `timeout`。两者均可在保留期内重试原任务。`local_kana` 提示译文仍含假名字母，包括半角片假名。单独的间隔号、长音符和浊点不触发该警告。既有任务保留执行时的统计。
+
 #### 其他供应商的参数
 
 例如上传字幕时只想改成法语，可传 `request={"translation":{"target":"french"}}`。以下是转写附带翻译时覆盖多项默认值的示例，provider、model 需要替换为实际获准的名称。

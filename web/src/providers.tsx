@@ -415,8 +415,8 @@ function LocalProvider({
   return (
     <>
       <p>
-        日语 → 简体中文 · 单路运行 · 权重目录 /models/translation/ ·
-        勾选允许使用的档位
+        日语 → 简体中文 · 同模型、同线程配置共享推理进程 · 权重目录
+        /models/translation/ · 勾选允许使用的档位
       </p>
       {Object.keys(profiles).map((k) => {
         const m = profiles[k],
@@ -472,7 +472,7 @@ function LocalProvider({
           </select>
         </label>
         {Object.entries({
-          threads: "翻译线程（上限 " + cpu + "）",
+          threads: "共享翻译线程（上限 " + cpu + "）",
           cpu_asr_limit: "翻译时 CPU 转写路数上限",
           idle_seconds: "空闲卸载（秒，0 立即）",
           startup_timeout_seconds: "加载超时（秒）",

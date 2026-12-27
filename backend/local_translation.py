@@ -12,6 +12,9 @@ import httpx
 from .local_models import LocalError
 from .progress import Reporter, predict
 
+# Match kana letters, including half-width katakana. Separators, length
+# marks, iteration marks and standalone diacritics carry no lexical content.
+KANA = re.compile(r"[ぁ-ゖゟァ-ヺヿㇰ-ㇿｦ-ｯｱ-ﾝ]")
 INVALID = re.compile(
     r"-->|</?(?:scene|summary|translation|original|subtitle)\b|(?:Original|翻译|Translation)>|\x60\x60\x60|^#\d+|[\x00-\x08\x0b-\x1f]",
     re.I | re.M,
@@ -83,7 +86,46 @@ def resume(directory, manifest, rows):
     return journal, result
 
 
+async def translate_cue(server, p, t, body, reporter, stall_seconds):
+    spec = t["effective"]["local_translation"]
+    part = t["progress"]["translation"]
+    # A cue counts as progress only after validation. Model
+    # loading, reconnects and retries share its time budget.
+    deadline = asyncio.timeout(stall_seconds)
+    try:
+        async with deadline:
+            for attempt in range(p.max_retries + 1):
+                await server.ensure(spec, p.local, t)
+                if "startup_seconds" not in part:
+                    part["startup_seconds"] = round(
+                        time.monotonic() - reporter.start, 3
+                    )
+                    reporter.start = time.monotonic()
+                request_start = time.monotonic()
+                try:
+                    async with asyncio.timeout(p.local.request_timeout_seconds):
+                        value = clean(await server.generate(body))
+                    return value, time.monotonic() - request_start
+                except (
+                    ValueError,
+                    KeyError,
+                    IndexError,
+                    TypeError,
+                    httpx.HTTPError,
+                    TimeoutError,
+                ):
+                    await server.retry()
+                    if attempt == p.max_retries:
+                        raise LocalError("translation_incomplete") from None
+                    part["retries"] = part.get("retries", 0) + 1
+    except TimeoutError:
+        if not deadline.expired():
+            raise
+        raise LocalError("local_translation_stalled") from None
+
+
 async def translate(rt, t, src, out, p, estimate):
+    stall_seconds = rt.cfg.execution.local_translation_stall_seconds
     spec = t["effective"]["local_translation"]
     text = src.read_text(encoding="utf-8-sig")
     rows = parse(text)
@@ -104,11 +146,10 @@ async def translate(rt, t, src, out, p, estimate):
     reporter.offset = len(results)
     reporter.update("translating", len(results), total)
     server = rt.local
-    started = time.monotonic()
     error = None
     generated = 0
     try:
-        async with server.session(p.local):
+        async with server.session(p.local, t):
             with journal.open("a") as f:
                 flushed = time.monotonic()
                 for i, (n, stamp, body) in enumerate(rows):
@@ -116,38 +157,16 @@ async def translate(rt, t, src, out, p, estimate):
                         continue
                     if rt.disk()["blocked"]:
                         raise LocalError("local_disk_full")
-                    for attempt in range(p.max_retries + 1):
-                        await server.ensure(spec, p.local, t)
-                        if "startup_seconds" not in part:
-                            part["startup_seconds"] = round(
-                                time.monotonic() - started, 3
-                            )
-                            reporter.start = time.monotonic()
-                        request_start = time.monotonic()
-                        try:
-                            async with asyncio.timeout(p.local.request_timeout_seconds):
-                                value = clean(await server.generate(body))
-                            duration = time.monotonic() - request_start
-                            if generated == 0:
-                                part["first_line_seconds"] = round(duration, 3)
-                            else:
-                                part["warm_seconds"] = round(
-                                    part.get("warm_seconds", 0) + duration, 3
-                                )
-                            generated += 1
-                            break
-                        except (
-                            ValueError,
-                            KeyError,
-                            IndexError,
-                            TypeError,
-                            httpx.HTTPError,
-                            TimeoutError,
-                        ):
-                            await server.close()
-                            if attempt == p.max_retries:
-                                raise LocalError("translation_incomplete") from None
-                            part["retries"] = part.get("retries", 0) + 1
+                    value, duration = await translate_cue(
+                        server, p, t, body, reporter, stall_seconds
+                    )
+                    if generated == 0:
+                        part["first_line_seconds"] = round(duration, 3)
+                    else:
+                        part["warm_seconds"] = round(
+                            part.get("warm_seconds", 0) + duration, 3
+                        )
+                    generated += 1
                     f.write(
                         json.dumps([i, digest(body), value], ensure_ascii=False) + "\n"
                     )
@@ -166,7 +185,7 @@ async def translate(rt, t, src, out, p, estimate):
     finally:
         reporter.close()
     if results:
-        kana = sum(bool(re.search("[ぁ-ゟァ-ヿ]", v)) for v in results.values())
+        kana = sum(bool(KANA.search(v)) for v in results.values())
         part["repeat_lines"] = sum(
             bool(re.search(r"(.{3,24})\1{3}", v)) for v in results.values()
         )

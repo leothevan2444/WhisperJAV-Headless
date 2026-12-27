@@ -23,7 +23,8 @@ execution:
   cpu_threads_per_task: 4
   cancel_timeout_seconds: 15
   task_timeout_seconds: 86400
-  translation_timeout_seconds: 3600
+  translation_timeout_seconds: 14400
+  local_translation_stall_seconds: 300
 defaults:
   pipeline: balanced
   language: japanese

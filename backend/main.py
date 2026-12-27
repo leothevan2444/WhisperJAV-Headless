@@ -148,7 +148,7 @@ def create_app(cfg=None, engine=None):
     rt = None
     app = FastAPI(
         title="WhisperJAV Headless",
-        version="0.14.0",
+        version="0.15.0",
         lifespan=lifetime,
         docs_url=None,
         redoc_url=None,

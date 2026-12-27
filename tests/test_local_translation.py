@@ -72,3 +72,52 @@ def test_reject_journal_conflicts(tmp_path):
 def test_no_protocol_leak(text):
     with pytest.raises(ValueError):
         clean(text)
+
+
+@pytest.mark.parametrize("value", ["・回来啦", "呀啦ー", "･ｰﾞﾟ゛゜ゝゞヽヾ", "中文。"])
+def test_symbols_are_not_kana(value):
+    from backend.local_translation import KANA
+
+    assert not KANA.search(value)
+
+
+@pytest.mark.parametrize("value", ["かな", "・キュ", "ｷｭｰ", "ゔ", "け祭", "ㇰ"])
+def test_detect_kana_letters(value):
+    from backend.local_translation import KANA
+
+    assert KANA.search(value)
+
+
+def test_shared_process_retry_does_not_kill_peer():
+    from types import SimpleNamespace
+
+    from backend.llama_server import LlamaServer
+
+    async def exercise():
+        config = SimpleNamespace(execution=SimpleNamespace(max_translation_tasks=2))
+        server = LlamaServer(None, config, None)
+        options = SimpleNamespace(idle_seconds=0)
+        first = asyncio.Event()
+        done = asyncio.Event()
+        closed = []
+
+        async def close():
+            closed.append(True)
+
+        server.close = close
+
+        async def peer():
+            async with server.session(options):
+                first.set()
+                await done.wait()
+
+        task = asyncio.create_task(peer())
+        await first.wait()
+        async with server.session(options):
+            await server.retry()
+            assert not closed
+        done.set()
+        await task
+        assert not server.users
+
+    asyncio.run(exercise())

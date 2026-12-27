@@ -134,7 +134,18 @@ class Runtime:
             return
         used = Counter(slot for _, slot, _ in self.active.values())
         pending = self.db.pending()
-        busy = self.local_busy()
+        # Include claims that have not entered their coroutine yet.
+        local_specs = [
+            task["effective"]["local_translation"]
+            for _, slot, task in self.active.values()
+            if slot == "translation" and task["effective"].get("local_translation")
+        ]
+        batch = local_specs[0] if local_specs else None
+        # Resize only after current leases drain. A different profile at
+        # the head of the local queue also stops refill until it can run.
+        drain = self.local_probe or bool(
+            batch and self.local.slots != self.limits["translation"]
+        )
         used["translation"] += int(self.local_probe)
         cap = self.limits["cpu"]
         local = next(
@@ -159,7 +170,7 @@ class Runtime:
                     for t in pending
                 )
             )
-            if busy or waiting:
+            if local_specs or self.local_probe or waiting:
                 cap = min(cap, local.local.cpu_asr_limit)
         for t in pending:
             id = t["id"]
@@ -176,20 +187,26 @@ class Runtime:
             spec = t["effective"].get("local_translation") if tr else None
             if slot == "cpu" and used[slot] >= cap:
                 continue
-            if spec and (
-                busy
-                or used["cpu"] > cap
-                or self.engine.local.status(spec["profile"])
-                in ("checking", "unchecked")
-            ):
-                continue
+            if spec:
+                if batch and spec != batch:
+                    drain = True
+                if (
+                    drain
+                    or used["cpu"] > cap
+                    or self.engine.local.status(spec["profile"])
+                    in ("checking", "unchecked")
+                ):
+                    continue
             if not self.db.claim(
                 t,
                 "running",
                 "translating" if tr else "preparing",
             ):
                 continue
-            busy = busy or bool(spec)
+            if spec:
+                if not batch:
+                    self.local.slots = self.limits["translation"]
+                batch = spec
             used[slot] += 1
             job = asyncio.create_task(self.run(t, tr))
             self.active[id] = (job, slot, t)
@@ -508,6 +525,7 @@ class Runtime:
                 409,
             )
             require(p.local.threads <= cpu_limit(), "翻译线程超过可用 CPU 数")
+            self.local.slots = self.limits["translation"]
             self.local_probe = True
             try:
                 async with self.local.session(p.local):

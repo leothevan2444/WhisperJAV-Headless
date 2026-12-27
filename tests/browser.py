@@ -140,6 +140,9 @@ with tempfile.TemporaryDirectory() as tmp:
             assert reveal() == old
             click("服务配置")
             save = page.get_by_role("button", name="保存配置", exact=True)
+            expect(page.get_by_label("翻译总超时")).to_have_value("14400")
+            expect(page.get_by_label("本地翻译无进展超时")).to_have_value("300")
+            page.get_by_label("本地翻译无进展超时").fill("360")
             expect(page.get_by_label("最大连接数")).to_have_value("100")
             page.get_by_label("实时订阅").select_option("关闭")
             save.click()
@@ -211,6 +214,7 @@ with tempfile.TemporaryDirectory() as tmp:
             page.get_by_text("CPU 0/3").wait_for()
             click("服务设置")
             click("服务配置")
+            expect(page.get_by_label("本地翻译无进展超时")).to_have_value("360")
             assert page.get_by_label("CPU 最大并发", exact=True).input_value() == "3"
             click("字幕翻译")
             assert page.get_by_label("默认目标语言").input_value() == "french"

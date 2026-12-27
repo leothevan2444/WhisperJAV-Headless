@@ -53,7 +53,8 @@ class Execution(Strict):
     cpu_threads_per_task: PositiveInt = 4
     cancel_timeout_seconds: PositiveInt = 15
     task_timeout_seconds: PositiveInt = 86400
-    translation_timeout_seconds: PositiveInt = 3600
+    translation_timeout_seconds: PositiveInt = 14400
+    local_translation_stall_seconds: PositiveInt = 300
 
 
 class Retention(Strict):

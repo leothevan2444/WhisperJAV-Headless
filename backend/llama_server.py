@@ -21,6 +21,10 @@ class LlamaServer:
         self.proc = self.client = self.loaded = None
         self.lock = asyncio.Lock()
         self.deadline = None
+        self.slots = config.execution.max_translation_tasks
+        self.loaded_slots = 0
+        self.users = {}
+        self.tainted = False
 
     async def close(self):
         self.deadline = self.loaded = None
@@ -45,6 +49,7 @@ class LlamaServer:
     async def reap(self):
         if (
             self.proc
+            and not self.users
             and not self.lock.locked()
             and (
                 self.proc.returncode is not None
@@ -56,31 +61,67 @@ class LlamaServer:
                 await self.close()
 
     @asynccontextmanager
-    async def session(self, options):
+    async def session(self, options, task=None):
+        # The scheduler reserves capacity before claim. Never hold the
+        # lifecycle lock across inference: requests use separate HTTP streams.
+        owner = asyncio.current_task()
+        self.users[owner] = task["effective"]["local_translation"] if task else None
+        self.deadline = None
+        try:
+            yield
+        except BaseException:
+            self.tainted = True
+            raise
+        finally:
+            self.users.pop(owner)
+            if self.proc and task:
+                self.monitor.detach(self.proc.pid, task)
+            if not self.users:
+                async with self.lock:
+                    if not self.users and self.proc:
+                        if self.tainted or not options.idle_seconds:
+                            await self.close()
+                        else:
+                            self.deadline = (
+                                asyncio.get_running_loop().time() + options.idle_seconds
+                            )
+
+    async def retry(self):
+        # A closed HTTP stream cancels its request. Do not kill a peer's
+        # process. Recycle a suspect server when its last lease exits.
         async with self.lock:
+            if len(self.users) <= 1:
+                await self.close()
+            else:
+                self.tainted = True
+
+    async def ensure(self, spec, options, task=None):
+        self.registry.check(spec["profile"])
+        async with self.lock:
+            if self.ready(spec):
+                if task:
+                    self.monitor.share(self.proc.pid, task)
+                return
+            if any(peer and peer != spec for peer in self.users.values()):
+                raise LocalError("translation_config_changed")
+            await self.close()
+            self.tainted = False
             try:
-                yield
+                await self.start(spec, options, task)
             except BaseException:
                 await self.close()
                 raise
-            finally:
-                if self.proc:
-                    self.monitor.detach(self.proc.pid)
-                    if options.idle_seconds:
-                        self.deadline = (
-                            asyncio.get_running_loop().time() + options.idle_seconds
-                        )
-                    else:
-                        await self.close()
 
-    async def ensure(self, spec, options, task=None):
+    def ready(self, spec):
+        return (
+            self.proc is not None
+            and self.proc.returncode is None
+            and self.loaded == spec
+            and self.loaded_slots == self.slots
+        )
+
+    async def start(self, spec, options, task):
         profile = spec["profile"]
-        self.registry.check(profile)
-        if self.proc and self.proc.returncode is None and self.loaded == spec:
-            if task and self.proc.pid not in self.monitor.workers:
-                self.monitor.attach(self.proc.pid, task, reused=True)
-            return
-        await self.close()
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -111,13 +152,13 @@ class LlamaServer:
                     "-ngl",
                     "0",
                     "-np",
-                    "1",
+                    str(self.slots),
                     "-m",
                     str(self.registry.path(profile)),
                     "--alias",
                     spec["model_id"],
                     "-c",
-                    str(CONTEXT),
+                    str(CONTEXT * self.slots),
                     "-t",
                     n,
                     "-tb",
@@ -164,6 +205,7 @@ class LlamaServer:
                         await asyncio.sleep(0.25)
                     else:
                         raise LocalError("local_engine_unavailable")
+                    self.loaded_slots = self.slots
                     self.loaded = spec
                     if not (await self.generate("こんにちは。")).strip():
                         raise LocalError("local_engine_unavailable")
@@ -182,22 +224,23 @@ class LlamaServer:
     async def generate(self, text):
         if len(text) > CONTEXT * 4:
             raise LocalError("local_input_too_long")
+        client, model = self.client, self.loaded["model_id"]
         messages = [dict(role="user", content=PROMPT + text)]
         # Byte length conservatively bounds short inputs. Tokenize long ones
         # with the running GGUF's template, reserving space for the completion.
         if len(text.encode()) > CONTEXT - MAX_OUTPUT - 256:
-            r = await self.client.post("/apply-template", json={"messages": messages})
+            r = await client.post("/apply-template", json={"messages": messages})
             r.raise_for_status()
-            r = await self.client.post(
+            r = await client.post(
                 "/tokenize", json=dict(content=r.json()["prompt"], parse_special=True)
             )
             r.raise_for_status()
             if len(r.json()["tokens"]) + MAX_OUTPUT > CONTEXT:
                 raise LocalError("local_input_too_long")
-        r = await self.client.post(
+        r = await client.post(
             "/v1/chat/completions",
             json=dict(
-                model=self.loaded["model_id"],
+                model=model,
                 messages=messages,
                 temperature=0,
                 max_tokens=MAX_OUTPUT,

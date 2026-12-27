@@ -52,6 +52,8 @@ const labels: Dict = {
   empty: "没有有效字幕",
   suspect: "覆盖偏低，请复核",
   translation_incomplete: "部分字幕未翻译",
+  local_translation_stalled:
+    "本地翻译长时间没有完成新字幕，请检查 CPU 负载或调整无进展超时后重试",
   local_engine_unavailable: "本地推理启动失败，请检查引擎与内存",
   local_model_missing: "内置模型未挂载",
   local_model_invalid: "内置模型待校验或校验失败",

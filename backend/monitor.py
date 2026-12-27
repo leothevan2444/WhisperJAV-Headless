@@ -57,13 +57,11 @@ def summary(rows):
 
 class Worker:
     def __init__(self, t):
-        self.task = t
-        self.key = (
-            t["id"],
-            t["attempt"],
+        self.owners = {t["id"]: t}
+        self.phase = (
             "translation"
             if t["stage"] in ("translating", "finalizing")
-            else "transcription",
+            else "transcription"
         )
         self.last = time.monotonic()
         self.previous = {}
@@ -84,28 +82,36 @@ class Worker:
 
         cpu = delta(0)
         rss = sum(p[1] for p in processes.values())
-        row = records.setdefault(
-            (*self.key, stage),
-            dict(
-                samples=0,
-                seconds=0,
-                cpu_seconds=0,
-                rss_area=0,
-                peak_cpu=0,
-                peak_rss=0,
-                read_bytes=0,
-                write_bytes=0,
-            ),
-        )
-        row["seconds"] += dt
-        row["samples"] += 1
-        row["cpu_seconds"] += cpu
-        row["rss_area"] += dt * rss
-        row["peak_rss"] = max(row["peak_rss"], rss)
-        row["peak_cpu"] = max(row["peak_cpu"], cpu / dt)
-        for k, i in (("read_bytes", 2), ("write_bytes", 3)):
-            value = delta(i)
-            row[k] = None if value is None or row[k] is None else row[k] + value
+        # Sample the PID tree once; divide shared CPU, memory and I/O
+        # by the number of translation jobs attached at this sample.
+        shares = len(self.owners)
+        cpu /= shares
+        rss /= shares
+        for task in self.owners.values():
+            row = records.setdefault(
+                (task["id"], task["attempt"], self.phase, stage),
+                dict(
+                    samples=0,
+                    seconds=0,
+                    cpu_seconds=0,
+                    rss_area=0,
+                    peak_cpu=0,
+                    peak_rss=0,
+                    read_bytes=0,
+                    write_bytes=0,
+                ),
+            )
+            row["seconds"] += dt
+            row["samples"] += 1
+            row["cpu_seconds"] += cpu
+            row["rss_area"] += dt * rss
+            row["peak_rss"] = max(row["peak_rss"], rss)
+            row["peak_cpu"] = max(row["peak_cpu"], cpu / dt)
+            for k, i in (("read_bytes", 2), ("write_bytes", 3)):
+                value = delta(i)
+                if value is not None:
+                    value /= shares
+                row[k] = None if value is None or row[k] is None else row[k] + value
         self.previous = processes
         self.last = now
 
@@ -128,7 +134,19 @@ class Monitor:
             self.workers[pid].previous = processes([pid])[pid]
         self.wake.set()
 
-    def detach(self, pid):
+    def share(self, pid, t):
+        worker = self.workers.get(pid)
+        if not worker:
+            self.attach(pid, t, reused=True)
+        else:
+            worker.owners[t["id"]] = t
+
+    def detach(self, pid, task=None):
+        worker = self.workers.get(pid)
+        if task and worker:
+            worker.owners.pop(task["id"], None)
+            if worker.owners:
+                return
         self.workers.pop(pid, None)
 
     def release(self, task, attempt):
@@ -140,7 +158,10 @@ class Monitor:
     async def loop(self):
         while True:
             self.wake.clear()
-            workers = {pid: (w, w.task["stage"]) for pid, w in self.workers.items()}
+            workers = {
+                pid: (w, next(iter(w.owners.values()))["stage"])
+                for pid, w in self.workers.items()
+            }
             try:
                 now, point, groups = await asyncio.to_thread(
                     self.reader.sample, list(workers)
